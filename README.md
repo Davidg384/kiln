@@ -73,6 +73,17 @@ codec. After a file is processed, the **Output** column shows its real size.
 .venv\Scripts\python -m pytest
 ```
 
+To run Ruff and basic file checks (whitespace, line endings, TOML/YAML syntax,
+merge markers, large files) on every commit, install the git hook once:
+
+```powershell
+.venv\Scripts\pre-commit install
+.venv\Scripts\pre-commit run --all-files
+```
+
+The Ruff hook is pinned in `.pre-commit-config.yaml`. Keep it on the same
+version as the Ruff in your virtual environment.
+
 `tests/jobs/test_job_integration.py` runs real FFmpeg jobs and is skipped when
 FFmpeg isn't installed.
 
