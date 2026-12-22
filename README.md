@@ -1,4 +1,4 @@
-# Kiln
+<h1><img src="docs/logo.svg" alt="Kiln" width="300"></h1>
 
 A desktop app for batch converting, compressing and splitting video files. It
 uses FFmpeg for the encoding and PySide6 (Qt) for the interface.
@@ -211,15 +211,29 @@ you.
 - Optional: seconv and Tesseract, for reading image subtitles with OCR. See
   [Image subtitles and OCR](#image-subtitles-and-ocr).
 
-## Running
+## Installing and starting
+
+Run the installer once from the project folder:
+
+- Windows: double-click `install.cmd`, or run it in a terminal.
+- Linux and macOS: run `./install.sh` in a terminal.
+
+It needs Python 3.11 or newer and says so if it can't find it. It creates a
+Python environment in `.venv` with Kiln and its dependencies, or leaves an
+existing one alone, and then offers a desktop shortcut with Kiln's icon that
+runs the start script. On Linux the shortcut is a `kiln.desktop` file on the
+desktop; on macOS it is a small `Kiln.app`.
+
+Start Kiln with `start-kiln.cmd` (Windows) or `./start-kiln.sh` (Linux and
+macOS), or the shortcut. If the environment isn't set up yet, the start script
+says so and offers to run the installer.
+
+For development, install the extra tools into the same environment:
 
 ```powershell
-python -m venv .venv
 .venv\Scripts\pip install -e ".[dev]"
 .venv\Scripts\python -m kiln
 ```
-
-Installing also creates a `kiln` launcher in `.venv\Scripts`.
 
 ## About the estimates
 
@@ -271,6 +285,10 @@ and on every push to `main` (`.github/workflows/ci.yml`).
 
 ### Layout
 
+`install.cmd`, `install.sh`, `start-kiln.cmd` and `start-kiln.sh` are in the project
+folder. `packaging/icons/` holds the shortcut icons (`.ico`, `.png`, `.icns`); after
+changing `kiln.svg`, run `python packaging/make_icons.py` to render them again.
+
 The package lives in `src/kiln/`, and `tests/` mirrors its sub-packages.
 Everything outside `gui/` is Qt-free.
 
@@ -304,5 +322,6 @@ Everything outside `gui/` is Qt-free.
 | `gui/main_window.py` | Main window that wires everything together |
 | `gui/queue/` | Queue table model, progress delegate and the controller that runs it |
 | `gui/file_manager.py` | Showing an output in Explorer |
+| `gui/app_icon.py`, `gui/assets/kiln.svg` | The app icon. `docs/logo.svg` is the logo with the name |
 | `gui/widgets/` | Library, queue and settings panels, and the track dialog |
 | `gui/background_tasks.py` | Probing, encoder and OCR tool detection, and jobs on worker threads |
