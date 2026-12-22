@@ -12,7 +12,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from kiln.formatting import format_size, format_size_change
+from kiln.formatting import format_duration, format_size, format_size_change
 from kiln.gui.queue.model import QueueColumn, QueueModel, QueueTotals
 from kiln.gui.queue.status_delegate import ProgressStatusDelegate
 from kiln.gui.widgets.common import StatTile
@@ -24,6 +24,7 @@ _STATUS_COLUMN_WIDTH = 190
 
 class QueuePanel(QWidget):
     track_selection_requested = Signal(int)
+    open_folder_requested = Signal(int)
 
     def __init__(self, model: QueueModel) -> None:
         super().__init__()
@@ -45,6 +46,7 @@ class QueuePanel(QWidget):
         layout.addLayout(self._build_stat_tiles())
 
         self.tracks_button.clicked.connect(self._request_track_selection)
+        self.open_folder_button.clicked.connect(self._request_open_folder)
         self.move_up_button.clicked.connect(lambda: self._move_selected_row(-1))
         self.move_down_button.clicked.connect(lambda: self._move_selected_row(1))
         self.requeue_button.clicked.connect(self._requeue_selected)
@@ -67,6 +69,10 @@ class QueuePanel(QWidget):
         header.addStretch()
         self.tracks_button = QPushButton("Tracks…")
         self.tracks_button.setToolTip("Choose which tracks of the selected MKV file are extracted")
+        self.open_folder_button = QPushButton("Open Folder")
+        self.open_folder_button.setToolTip(
+            "Open the folder the selected file's output is written to"
+        )
         self.move_up_button = QPushButton("↑")
         self.move_down_button = QPushButton("↓")
         self.requeue_button = QPushButton("Requeue")
@@ -77,6 +83,7 @@ class QueuePanel(QWidget):
         self.clear_all_button.setObjectName("Danger")
         for button in (
             self.tracks_button,
+            self.open_folder_button,
             self.move_up_button,
             self.move_down_button,
             self.requeue_button,
@@ -118,7 +125,14 @@ class QueuePanel(QWidget):
         self.source_tile = StatTile("Source size")
         self.estimate_tile = StatTile("Estimated output")
         self.output_tile = StatTile("Actual output")
-        for tile in (self.files_tile, self.source_tile, self.estimate_tile, self.output_tile):
+        self.time_tile = StatTile("Estimated time")
+        for tile in (
+            self.files_tile,
+            self.source_tile,
+            self.estimate_tile,
+            self.output_tile,
+            self.time_tile,
+        ):
             tiles.addWidget(tile)
         return tiles
 
@@ -144,11 +158,23 @@ class QueuePanel(QWidget):
             )
         else:
             self.output_tile.show_value("—", "")
+        if totals.estimated_seconds:
+            note = (
+                "for unfinished files" if totals.seconds_measured else "rough, for unfinished files"
+            )
+            self.time_tile.show_value(f"≈ {format_duration(totals.estimated_seconds)}", note)
+        else:
+            self.time_tile.show_value("—", "")
 
     def _request_track_selection(self) -> None:
         rows = self.selected_rows()
         if len(rows) == 1:
             self.track_selection_requested.emit(self._model.item_at(rows[0]).item_id)
+
+    def _request_open_folder(self) -> None:
+        rows = self.selected_rows()
+        if len(rows) == 1:
+            self.open_folder_requested.emit(self._model.item_at(rows[0]).item_id)
 
     def _move_selected_row(self, offset: int) -> None:
         rows = self.selected_rows()
@@ -178,6 +204,7 @@ class QueuePanel(QWidget):
             and selected_items[0].is_mkv
             and selected_items[0].media_info is not None
         )
+        self.open_folder_button.setEnabled(single_selection)
         self.move_up_button.setEnabled(single_selection)
         self.move_down_button.setEnabled(single_selection)
         self.requeue_button.setEnabled(any(item.is_finished for item in selected_items))

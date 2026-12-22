@@ -47,6 +47,10 @@ class StatTile(QFrame):
         layout.addWidget(self._value_label)
         layout.addWidget(self._detail_label)
 
+    @property
+    def value(self) -> str:
+        return self._value_label.text()
+
     def show_value(self, value: str, detail: str = "") -> None:
         self._value_label.setText(value)
         self._detail_label.setText(detail)

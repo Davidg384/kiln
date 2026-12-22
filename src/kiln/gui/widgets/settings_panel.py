@@ -49,6 +49,14 @@ BFLIX_DESCRIPTION = (
     "video is encoded to AV1. Audio becomes AAC. Image subtitles are read with OCR when "
     "seconv and Tesseract are installed."
 )
+KEEP_SOURCE = "keep"
+RECYCLE_SOURCE = "recycle"
+DELETE_SOURCE = "delete"
+SOURCE_ACTIONS = {
+    KEEP_SOURCE: "Keep it",
+    RECYCLE_SOURCE: "Move it to the Recycle Bin",
+    DELETE_SOURCE: "Delete it permanently",
+}
 BFLIX_NO_OUTPUT_FOLDER_WARNING = (
     "Choose an output folder: next to the source, Bflix lists the original and the export as "
     "two episodes."
@@ -296,10 +304,13 @@ class SettingsPanel(QScrollArea):
 
     def _build_after_processing_card(self) -> None:
         layout = self._add_card("After processing")
-        self.delete_source = QCheckBox("Delete the source video when it succeeds")
-        self.use_recycle_bin = QCheckBox("Move to the Recycle Bin instead of deleting")
-        layout.addWidget(self.delete_source)
-        layout.addWidget(self.use_recycle_bin)
+        row = QHBoxLayout()
+        row.addWidget(QLabel("When a file succeeds, its source"))
+        self.source_action_combo = QComboBox()
+        for key, label in SOURCE_ACTIONS.items():
+            self.source_action_combo.addItem(label, key)
+        row.addWidget(self.source_action_combo, 1)
+        layout.addLayout(row)
 
     def _load_settings(self, settings: AppSettings) -> None:
         encode, output = settings.encode, settings.output
@@ -328,8 +339,10 @@ class SettingsPanel(QScrollArea):
         self.preserve_structure.setChecked(output.preserve_structure)
         self.filename_suffix_edit.setText(output.filename_suffix)
         self.overwrite.setChecked(output.overwrite)
-        self.delete_source.setChecked(output.delete_source)
-        self.use_recycle_bin.setChecked(output.use_recycle_bin)
+        source_action = KEEP_SOURCE
+        if output.delete_source:
+            source_action = RECYCLE_SOURCE if output.use_recycle_bin else DELETE_SOURCE
+        self.source_action_combo.setCurrentIndex(self.source_action_combo.findData(source_action))
 
     def encode_settings(self) -> EncodeSettings:
         return EncodeSettings(
@@ -356,8 +369,8 @@ class SettingsPanel(QScrollArea):
             preserve_structure=self.preserve_structure.isChecked(),
             filename_suffix=self.filename_suffix_edit.text(),
             overwrite=self.overwrite.isChecked(),
-            delete_source=self.delete_source.isChecked(),
-            use_recycle_bin=self.use_recycle_bin.isChecked(),
+            delete_source=self.source_action_combo.currentData() != KEEP_SOURCE,
+            use_recycle_bin=self.source_action_combo.currentData() != DELETE_SOURCE,
             extract_mkv_tracks=self.extract_tracks.isChecked(),
             extract_subtitles=self.extract_subtitles.isChecked(),
             extract_only=self.extract_only.isChecked(),
@@ -396,6 +409,7 @@ class SettingsPanel(QScrollArea):
             self.audio_bitrate_combo,
             self.resolution_combo,
             self.frame_rate_combo,
+            self.source_action_combo,
         ):
             combo.currentIndexChanged.connect(self._on_setting_changed)
         for slider in (self.compression_slider, self.speed_slider):
@@ -411,8 +425,6 @@ class SettingsPanel(QScrollArea):
             self.extract_only,
             self.preserve_structure,
             self.overwrite,
-            self.delete_source,
-            self.use_recycle_bin,
             self.output_to_custom_folder,
         ):
             toggle.toggled.connect(self._on_setting_changed)
@@ -539,7 +551,6 @@ class SettingsPanel(QScrollArea):
         self.output_folder_edit.setEnabled(uses_custom_folder)
         self.browse_output_button.setEnabled(uses_custom_folder)
         self.preserve_structure.setEnabled(uses_custom_folder)
-        self.use_recycle_bin.setEnabled(self.delete_source.isChecked())
 
     def _refresh_compression_controls(
         self, codec: VideoCodec, encoder: EncoderProfile | None

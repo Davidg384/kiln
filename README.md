@@ -10,11 +10,14 @@ uses FFmpeg for the encoding and PySide6 (Qt) for the interface.
 - **Add videos** one file at a time, or open a folder (with or without its
   sub-folders) and use **Add All**, **Add Checked** or double-click. You can
   also drop files and folders onto the window.
-- **Queue** with reordering, removal, requeueing, per-file progress and an
-  overall progress bar with an ETA. You can add files while the queue is
-  running.
+- **Queue** with reordering, removal, requeueing, per-file progress (with the
+  encoding fps and speed) and an overall progress bar with the time left. You
+  can add files while the queue is running. **Open Folder** shows the selected
+  file's output in Explorer, or the folder it will be written to.
 - **Sizes** for each file (source, estimated output, actual output) and totals
   for the whole queue.
+- **Time estimates** for each file and for the whole queue before you start.
+  See [About the estimates](#about-the-estimates).
 - **Video codecs**: AV1 (SVT-AV1 and libaom), VP9, H.265/HEVC, H.264, Apple
   ProRes, MPEG-4 Part 2 (Xvid), or copying the stream unchanged.
 - **Containers**: MP4, MKV, WebM, MOV, M4V and AVI, plus DASH streams for web
@@ -46,8 +49,9 @@ uses FFmpeg for the encoding and PySide6 (Qt) for the interface.
   10-bit sources stay 10-bit when the codec supports it.
 - **Subtitles** are kept when the container allows. They are converted to
   mov_text for MP4/MOV and to WebVTT for WebM and DASH.
-- **Delete sources after success**, to the Recycle Bin by default. A source is
-  only removed when every output was written. A DASH export whose manifest
+- **Source files are kept** unless you choose, under **After processing**, to
+  move them to the Recycle Bin or delete them permanently after success. A source
+  is only removed when every output was written. A DASH export whose manifest
   can't be finished counts as failed.
 
 Settings are saved to `%APPDATA%\Kiln\settings.json`.
@@ -87,7 +91,8 @@ and deletes its samples. The queue shows the outcome, such as "Copied video:
 AV1 would save only 4%".
 
 When a track is left out or subtitles were read with OCR, the source is kept
-even if **Delete the source video** is on. Choose an output folder: next to the source, Bflix would list the
+even if **After processing** is set to remove sources. Choose an output folder:
+next to the source, Bflix would list the
 original and the export as two episodes. If the output would have the source's
 own name, it gets a `_converted` suffix instead.
 
@@ -216,13 +221,24 @@ python -m venv .venv
 
 Installing also creates a `kiln` launcher in `.venv\Scripts`.
 
-## About the size estimates
+## About the estimates
 
 Constant-quality encoding doesn't produce a predictable bitrate, so estimates
 are approximate. The model is bits-per-pixel for H.264, scaled by each codec's
 relative efficiency, the output resolution and frame rate, and the compression
 level. It is also capped at what the source stream would need in the target
 codec. After a file is processed, the **Output** column shows its real size.
+
+Time estimates (the **Est. time** column and the **Estimated time** total)
+divide the output's pixels by how many pixels per second the encoder handles,
+and treat copying as reading the source at disk speed. The Bflix size check
+and OCR are counted too. Until Kiln has timed an encoder at a speed setting on
+your computer, it uses a typical desktop figure, so the first estimate can be
+off by a few times (the column's tooltip says so). After each encode of at
+least a few seconds it records the real speed in its settings and uses that
+from then on. While the queue runs, the time left combines the current file's
+own progress with the remaining files' estimates, corrected by how long the
+finished files actually took compared with their estimates.
 
 ## Development
 
@@ -261,7 +277,7 @@ Everything outside `gui/` is Qt-free.
 | Path | What it holds |
 | --- | --- |
 | `settings.py` | User settings and their JSON file |
-| `formatting.py` | Human-readable sizes, durations and size changes |
+| `formatting.py` | Human-readable sizes, durations, frame rates and size changes |
 | `ffmpeg/executables.py` | Finding FFmpeg and listing its encoders |
 | `ffmpeg/probe.py` | Running ffprobe and parsing its output |
 | `ffmpeg/process.py` | FFmpeg process with progress parsing and cancellation |
@@ -274,6 +290,7 @@ Everything outside `gui/` is Qt-free.
 | `conversion/mp4_boxes.py` | Reading MP4 box headers: the `sidx` position and whether the index comes first |
 | `conversion/track_extraction.py` | Names and FFmpeg arguments for MKV track extraction |
 | `conversion/size_estimate.py` | Output-size estimates |
+| `conversion/time_estimate.py` | Processing-time estimates and the encode speeds they learn from |
 | `files/video_scanner.py` | Finding video files in a folder |
 | `files/output_paths.py` | Where outputs are written |
 | `files/output_replacement.py` | Swapping previous output files for new ones |
@@ -286,5 +303,6 @@ Everything outside `gui/` is Qt-free.
 | `jobs/queue_item.py` | State of one file in the queue |
 | `gui/main_window.py` | Main window that wires everything together |
 | `gui/queue/` | Queue table model, progress delegate and the controller that runs it |
+| `gui/file_manager.py` | Showing an output in Explorer |
 | `gui/widgets/` | Library, queue and settings panels, and the track dialog |
 | `gui/background_tasks.py` | Probing, encoder and OCR tool detection, and jobs on worker threads |

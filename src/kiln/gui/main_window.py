@@ -21,18 +21,22 @@ from PySide6.QtWidgets import (
 )
 
 from kiln import APP_NAME, __version__
+from kiln.conversion.dash import MANIFEST_FILE_NAME
+from kiln.conversion.time_estimate import EncodeSpeeds
 from kiln.ffmpeg.executables import FFmpegTools, find_tools_in_directory, locate_ffmpeg
 from kiln.ffmpeg.gpu import GpuInfo
 from kiln.ffmpeg.probe import MediaInfo
+from kiln.files.output_paths import output_directory
 from kiln.files.video_scanner import VIDEO_EXTENSIONS, find_video_files, is_video_file
 from kiln.gui.background_tasks import EncoderDetectionTask, OcrDetectionTask, ProbeTask
+from kiln.gui.file_manager import reveal_in_file_manager
 from kiln.gui.queue.controller import QueueController
 from kiln.gui.queue.model import QueueModel
 from kiln.gui.widgets.library_panel import LibraryPanel
 from kiln.gui.widgets.queue_panel import QueuePanel
 from kiln.gui.widgets.settings_panel import SettingsPanel
 from kiln.gui.widgets.track_selection_dialog import TrackSelectionDialog
-from kiln.jobs.job import JobContext, JobRequest, SizeEstimate, estimate_job
+from kiln.jobs.job import JobContext, JobEstimate, JobRequest, estimate_job
 from kiln.jobs.queue_item import QueueItem, QueueItemStatus
 from kiln.ocr.tools import SECONV_NAME, OcrTools
 from kiln.settings import AppSettings, save_settings
@@ -51,6 +55,14 @@ _OCR_MISSING = (
 )
 
 
+def _valid_pixel_rates(saved: dict[str, object]) -> dict[str, float]:
+    return {
+        key: float(rate)
+        for key, rate in saved.items()
+        if isinstance(rate, int | float) and not isinstance(rate, bool) and rate > 0
+    }
+
+
 class MainWindow(QMainWindow):
     def __init__(self, settings: AppSettings) -> None:
         super().__init__()
@@ -62,6 +74,7 @@ class MainWindow(QMainWindow):
         self._gpu_info = GpuInfo()
         self._compiled_encoders: frozenset[str] = frozenset()
         self._ocr_tools: OcrTools | None = None
+        self._encode_speeds = EncodeSpeeds(_valid_pixel_rates(settings.encode_speeds))
         self._probe_thread_pool = QThreadPool(self)
         self._probe_thread_pool.setMaxThreadCount(_PROBE_THREAD_COUNT)
         self._background_thread_pool = QThreadPool(self)
@@ -204,6 +217,7 @@ class MainWindow(QMainWindow):
         self.library_panel.include_subfolders_changed.connect(self._on_include_subfolders_changed)
         self.library_panel.add_paths_requested.connect(self._add_paths)
         self.queue_panel.track_selection_requested.connect(self._edit_track_selection)
+        self.queue_panel.open_folder_requested.connect(self._open_destination_folder)
         self.settings_panel.changed.connect(self._settings_debounce_timer.start)
         self._settings_debounce_timer.timeout.connect(self._on_settings_changed)
         self.queue_model.rowsRemoved.connect(self._mark_queued_files_in_library)
@@ -296,6 +310,7 @@ class MainWindow(QMainWindow):
             self._gpu_info.working_encoders,
             self._compiled_encoders or None,
             self._ocr_tools,
+            self._encode_speeds,
         )
 
     def _choose_files(self) -> None:
@@ -347,7 +362,7 @@ class MainWindow(QMainWindow):
         else:
             item.media_info = media_info
             item.status = QueueItemStatus.READY
-            item.size_estimate = self._estimate_item(item)
+            item.estimate = self._estimate_item(item)
         self.queue_model.refresh_item(item)
 
     def _mark_queued_files_in_library(self, *_: object) -> None:
@@ -366,7 +381,7 @@ class MainWindow(QMainWindow):
             elif path.is_file() and is_video_file(path):
                 self._add_paths([path], None)
 
-    def _estimate_item(self, item: QueueItem) -> SizeEstimate | None:
+    def _estimate_item(self, item: QueueItem) -> JobEstimate | None:
         if item.media_info is None:
             return None
         request = JobRequest(
@@ -383,6 +398,7 @@ class MainWindow(QMainWindow):
         self._save_settings()
 
     def _save_settings(self) -> None:
+        self._settings.encode_speeds = dict(self._encode_speeds.pixel_rates)
         self._settings.encode = self.settings_panel.encode_settings()
         self._settings.output = self.settings_panel.output_settings()
         try:
@@ -401,7 +417,7 @@ class MainWindow(QMainWindow):
         if not dialog.exec():
             return
         item.selected_tracks = dialog.selected_stream_indexes()
-        item.size_estimate = self._estimate_item(item)
+        item.estimate = self._estimate_item(item)
         self.queue_model.refresh_item(item)
         if not output_settings.extract_mkv_tracks:
             self.status_label.setText(
@@ -451,7 +467,23 @@ class MainWindow(QMainWindow):
         if status_text:
             self.status_label.setText(status_text)
 
+    def _open_destination_folder(self, item_id: int) -> None:
+        item = self.queue_model.find_item(item_id)
+        if item is None:
+            return
+        if item.output_paths and item.output_paths[0].exists():
+            output = item.output_paths[0]
+            reveal_in_file_manager(output.parent if output.name == MANIFEST_FILE_NAME else output)
+            return
+        settings = self.settings_panel.output_settings()
+        folder = output_directory(item.source_path, item.source_root, settings)
+        if folder.is_dir():
+            reveal_in_file_manager(folder, select=False)
+        else:
+            self.status_label.setText(f"{folder} doesn't exist yet: nothing was written there.")
+
     def _on_queue_finished(self, done_count: int, failed_count: int) -> None:
+        self._save_settings()
         summary = f"Finished: {done_count} done"
         if failed_count:
             summary += f", {failed_count} failed (see the log)"

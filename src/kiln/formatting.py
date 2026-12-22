@@ -1,4 +1,4 @@
-"""Human-readable sizes, durations and size changes."""
+"""Human-readable sizes, durations, frame rates and size changes."""
 
 _SIZE_UNITS = ("B", "KB", "MB", "GB", "TB")
 _MISSING_VALUE = "—"
@@ -23,6 +23,12 @@ def format_duration(seconds: float | None) -> str:
     if hours:
         return f"{hours}:{minutes:02d}:{remaining_seconds:02d}"
     return f"{minutes}:{remaining_seconds:02d}"
+
+
+def format_frame_rate(fps: float | None) -> str:
+    if not fps:
+        return _MISSING_VALUE
+    return f"{fps:.3f}".rstrip("0").rstrip(".") + " fps"
 
 
 def format_size_change(source_bytes: int, output_bytes: int) -> str:

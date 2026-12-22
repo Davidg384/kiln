@@ -11,11 +11,17 @@ from kiln.jobs.job import JobContext, JobRequest, JobResult
 from kiln.jobs.queue_item import QueueItem, QueueItemStatus
 from kiln.settings import EncodeSettings, OutputSettings
 
-_MIN_PROGRESS_FOR_ETA = 0.01
+_MIN_PROGRESS_TO_EXTRAPOLATE = 0.05
+_MIN_ESTIMATE_CORRECTION = 0.2
+_MAX_ESTIMATE_CORRECTION = 5.0
 
 
 def _with_outcome(status: str, outcome: str | None) -> str:
     return f"{status} · {outcome}" if outcome else status
+
+
+def _estimated_seconds(item: QueueItem) -> float:
+    return (item.estimate.seconds or 0.0) if item.estimate else 0.0
 
 
 def _progress_weight(item: QueueItem) -> float:
@@ -43,6 +49,8 @@ class QueueController(QObject):
         self._processed_items: list[QueueItem] = []
         self._stop_requested = False
         self._started_at = 0.0
+        self._item_started_at = 0.0
+        self._timed_items: list[tuple[float, float]] = []  # (estimated, actual) seconds
 
     @property
     def is_running(self) -> bool:
@@ -60,6 +68,7 @@ class QueueController(QObject):
         self._encode_settings = encode_settings
         self._output_settings = output_settings
         self._processed_items = []
+        self._timed_items = []
         self._stop_requested = False
         self._started_at = time.monotonic()
         if self._start_next_item():
@@ -89,6 +98,7 @@ class QueueController(QObject):
         item.status_message = "Starting"
         self._model.refresh_item(item)
         self._current_item = item
+        self._item_started_at = time.monotonic()
         self._running_task = JobTask(item.item_id, request, self._context)
         self._running_task.signals.progress.connect(self._on_job_progress)
         self._running_task.signals.finished.connect(self._on_job_finished)
@@ -110,6 +120,7 @@ class QueueController(QObject):
         if item is None or item.item_id != item_id:
             return
         self._apply_result(item, result)
+        self._record_timing(item, result)
         self._model.refresh_item(item)
         self._processed_items.append(item)
         self._current_item = None
@@ -154,6 +165,36 @@ class QueueController(QObject):
             f"  {format_size(item.source_size)} → {format_size(item.output_size)}"
         )
 
+    def _record_timing(self, item: QueueItem, result: JobResult) -> None:
+        measurement = result.encode_measurement
+        if measurement is not None and self._context is not None:
+            self._context.encode_speeds.record(
+                measurement.video, measurement.pixels, measurement.seconds
+            )
+        if item.status is QueueItemStatus.DONE and _estimated_seconds(item):
+            actual_seconds = time.monotonic() - self._item_started_at
+            self._timed_items.append((_estimated_seconds(item), actual_seconds))
+
+    def _estimate_correction(self) -> float:
+        """How much longer than estimated this run's files have taken."""
+        estimated = sum(estimate for estimate, _actual in self._timed_items)
+        if not estimated:
+            return 1.0
+        actual = sum(actual for _estimate, actual in self._timed_items)
+        return min(_MAX_ESTIMATE_CORRECTION, max(_MIN_ESTIMATE_CORRECTION, actual / estimated))
+
+    def _remaining_seconds(self, pending_items: list[QueueItem]) -> float | None:
+        correction = self._estimate_correction()
+        remaining = sum(_estimated_seconds(item) for item in pending_items) * correction
+        item = self._current_item
+        if item is not None:
+            elapsed = time.monotonic() - self._item_started_at
+            if item.progress >= _MIN_PROGRESS_TO_EXTRAPOLATE:
+                remaining += elapsed / item.progress - elapsed
+            else:
+                remaining += max(0.0, _estimated_seconds(item) * correction - elapsed)
+        return remaining or None
+
     def _emit_overall_progress(self) -> None:
         pending_items = [item for item in self._model.items if item.status is QueueItemStatus.READY]
         current_items = [self._current_item] if self._current_item else []
@@ -163,14 +204,12 @@ class QueueController(QObject):
         if self._current_item:
             done_weight += _progress_weight(self._current_item) * self._current_item.progress
         fraction = done_weight / total_weight if total_weight else 0.0
-        elapsed_seconds = time.monotonic() - self._started_at
         position = len(self._processed_items) + 1
         text = f"File {position} of {position + len(pending_items)}"
         if self._current_item:
             text += f" · {self._current_item.source_path.name}"
-        if fraction > _MIN_PROGRESS_FOR_ETA:
-            remaining_seconds = elapsed_seconds / fraction - elapsed_seconds
-            text += f" · ETA {format_duration(remaining_seconds)}"
+        if remaining_seconds := self._remaining_seconds(pending_items):
+            text += f" · about {format_duration(remaining_seconds)} left"
         self.overall_progress.emit(fraction, text)
 
     def _count_processed(self, status: QueueItemStatus) -> int:

@@ -9,6 +9,7 @@ def test_settings_round_trip(tmp_path: Path) -> None:
     settings = AppSettings()
     settings.encode.video_codec = "vp9"
     settings.output.delete_source = True
+    settings.encode_speeds = {"libsvtav1:8": 123e6}
     save_settings(settings, settings_path)
     assert load_settings(settings_path) == settings
 
