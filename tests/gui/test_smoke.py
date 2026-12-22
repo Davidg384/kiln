@@ -109,3 +109,63 @@ def test_track_dialog_returns_the_checked_tracks(
 
     dialog.track_list.item(1).setCheckState(Qt.CheckState.Unchecked)
     assert dialog.selected_stream_indexes() == {0, 2}
+
+
+def test_bflix_preset_disables_the_format_choices_and_warns_without_an_output_folder(
+    open_window: Callable[[FFmpegTools], MainWindow],
+) -> None:
+    window = open_window(FFmpegTools("missing-ffmpeg", "missing-ffprobe"))
+    panel = window.settings_panel
+    format_controls = (
+        panel.container_combo,
+        panel.video_codec_combo,
+        panel.audio_codec_combo,
+        panel.keep_all_audio,
+        panel.keep_subtitles,
+        panel.filename_suffix_edit,
+    )
+    assert all(control.isEnabled() for control in format_controls)
+    assert not panel.bflix_output_warning.isVisible()
+
+    panel.bflix.setChecked(True)
+    assert not any(control.isEnabled() for control in format_controls)
+    for control in (panel.compression_slider, panel.speed_slider, panel.resolution_combo):
+        assert control.isEnabled()
+    assert panel.bflix_output_warning.isVisible()
+    assert panel.encode_settings().bflix
+    assert panel.encode_settings().bflix_min_saving_percent == 20
+
+    panel.output_to_custom_folder.setChecked(True)
+    assert not panel.bflix_output_warning.isVisible()
+
+
+@pytest.mark.skipif(INSTALLED_TOOLS is None, reason="FFmpeg is not installed")
+def test_queue_skips_a_file_that_bflix_already_plays(
+    open_window: Callable[[FFmpegTools], MainWindow], tmp_path: Path
+) -> None:
+    assert INSTALLED_TOOLS is not None
+    source = tmp_path / "episode.mp4"
+    subprocess.run(
+        [
+            INSTALLED_TOOLS.ffmpeg_path,
+            *("-hide_banner", "-loglevel", "error"),
+            *("-f", "lavfi", "-i", "testsrc2=s=320x240:r=25:d=1"),
+            *("-c:v", "libx264", "-preset", "ultrafast", "-movflags", "+faststart", str(source)),
+        ],
+        check=True,
+    )
+    original = source.read_bytes()
+    window = open_window(INSTALLED_TOOLS)
+    window.settings_panel.bflix.setChecked(True)
+    window.settings_panel.bflix_min_saving.setValue(90)
+
+    window.library_panel.add_paths_requested.emit([source], None)
+    (item,) = window.queue_model.items
+    _wait_until(lambda: item.status is not QueueItemStatus.PROBING, "ffprobe")
+    window.start_button.click()
+    _wait_until(lambda: not window.queue_controller.is_running, "the queue")
+
+    assert item.status is QueueItemStatus.SKIPPED, window.log_view.toPlainText()
+    assert item.status_message.startswith("Already fine · Copied video: AV1 would")
+    assert source.read_bytes() == original
+    assert sorted(path.name for path in tmp_path.iterdir() if path.is_file()) == ["episode.mp4"]

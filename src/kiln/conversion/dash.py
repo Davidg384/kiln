@@ -1,36 +1,57 @@
-"""DASH output: muxer arguments, WebVTT subtitle files and manifest track details.
+"""DASH export: muxer arguments, subtitle files and the finished manifest.
 
-FFmpeg's DASH muxer only carries audio and video, so subtitles are written as
-WebVTT files beside the manifest and listed in it afterwards, along with track
-names and which audio track plays by default.
+FFmpeg writes one fragmented MP4 file per track and a manifest that lists every
+segment as if it were exactly four seconds long. ``complete_manifest`` swaps
+those lists for ``SegmentBase`` entries that point at each file's ``sidx`` index,
+which holds the real segment durations. FFmpeg's DASH muxer only carries audio
+and video, so subtitles are written as WebVTT files beside the manifest and
+listed in it afterwards, along with track names and which audio track plays by
+default.
 """
 
 import re
 import xml.etree.ElementTree as ElementTree
+from dataclasses import dataclass
 from pathlib import Path
 
+from kiln.conversion.mp4_boxes import sidx_byte_range
 from kiln.conversion.plan import AudioPlan, ConversionPlan, SubtitlePlan
 
 MANIFEST_FILE_NAME = "manifest.mpd"
+FFMPEG_MANIFEST_FILE_NAME = "ffmpeg-manifest.mpd"
 SEGMENT_SECONDS = 4
 WORKING_FOLDER_NAME = ".kiln-partial"
+TRACK_FILE_NAME_TEMPLATE = "track-$RepresentationID$.mp4"
 
 _GENERATED_FILE_NAME = re.compile(
     r"manifest\.mpd"
+    r"|track-\d+\.mp4"
+    r"|subtitle-\d+\.[\w-]+\.(?:vtt|ass)"
     r"|init-stream\d+\.webm"
     r"|chunk-stream\d+-\d{5,}\.webm"
-    r"|subtitle-\d+\.[\w-]+\.vtt"
 )
+_STYLED_SUBTITLE_CODECS = frozenset({"ass", "ssa"})
 _DEFAULT_FPS = 30.0
 _UNDETERMINED_LANGUAGE = "und"
 _SUBTITLE_BANDWIDTH = "256"
 _MPD_NAMESPACE = "urn:mpeg:dash:schema:mpd:2011"
 _ROLE_SCHEME = "urn:mpeg:dash:role:2011"
+_LIVE_PROFILE = "urn:mpeg:dash:profile:isoff-live:2011"
+_ON_DEMAND_PROFILE = "urn:mpeg:dash:profile:isoff-on-demand:2011"
 _MANIFEST_NAMESPACES = {
     "": _MPD_NAMESPACE,
     "xsi": "http://www.w3.org/2001/XMLSchema-instance",
     "xlink": "http://www.w3.org/1999/xlink",
 }
+
+
+@dataclass(frozen=True)
+class SubtitleFile:
+    """One subtitle file written beside the manifest, and how FFmpeg makes it."""
+
+    stream_index: int
+    codec: str
+    name: str
 
 
 def keyframe_interval(fps: float) -> int:
@@ -45,22 +66,32 @@ def dash_muxer_args(plan: ConversionPlan) -> list[str]:
         for stream_number in range(output_stream_count)
     )
     return [
-        "-dash_segment_type",
-        "webm",
-        "-seg_duration",
-        str(SEGMENT_SECONDS),
-        "-adaptation_sets",
-        adaptation_sets,
+        *("-dash_segment_type", "mp4"),
+        *("-single_file", "1", "-global_sidx", "1"),
+        *("-single_file_name", TRACK_FILE_NAME_TEMPLATE),
+        *("-seg_duration", str(SEGMENT_SECONDS)),
+        *("-adaptation_sets", adaptation_sets),
     ]
 
 
-def subtitle_file_name(subtitle: SubtitlePlan) -> str:
+def _subtitle_base_name(subtitle: SubtitlePlan) -> str:
     language = subtitle.stream.language or _UNDETERMINED_LANGUAGE
-    return f"subtitle-{subtitle.stream.index}.{language}.vtt"
+    return f"subtitle-{subtitle.stream.index}.{language}"
 
 
-def subtitle_output_paths(plan: ConversionPlan, manifest_path: Path) -> list[Path]:
-    return [manifest_path.parent / subtitle_file_name(subtitle) for subtitle in plan.subtitles]
+def subtitle_file_name(subtitle: SubtitlePlan) -> str:
+    return f"{_subtitle_base_name(subtitle)}.vtt"
+
+
+def subtitle_files(plan: ConversionPlan) -> list[SubtitleFile]:
+    """A WebVTT file per subtitle track, plus the original of each styled (ASS/SSA) track."""
+    files = []
+    for subtitle in plan.subtitles:
+        index = subtitle.stream.index
+        files.append(SubtitleFile(index, "webvtt", subtitle_file_name(subtitle)))
+        if subtitle.stream.codec in _STYLED_SUBTITLE_CODECS:
+            files.append(SubtitleFile(index, "copy", f"{_subtitle_base_name(subtitle)}.ass"))
+    return files
 
 
 def generated_files(output_folder: Path) -> list[Path]:
@@ -112,7 +143,8 @@ def _subtitle_adaptation_set(set_id: int, subtitle: SubtitlePlan) -> ElementTree
             "lang": subtitle.stream.language or _UNDETERMINED_LANGUAGE,
         },
     )
-    adaptation_set.extend(_track_description_elements(subtitle.stream.title, "subtitle"))
+    role = "forced-subtitle" if subtitle.stream.is_forced else "subtitle"
+    adaptation_set.extend(_track_description_elements(subtitle.stream.title, role))
     representation = ElementTree.SubElement(
         adaptation_set,
         _qualified("Representation"),
@@ -123,14 +155,49 @@ def _subtitle_adaptation_set(set_id: int, subtitle: SubtitlePlan) -> ElementTree
     return adaptation_set
 
 
+def _segment_base(track_path: Path) -> ElementTree.Element:
+    index_first_byte, index_last_byte = sidx_byte_range(track_path)
+    segment_base = ElementTree.Element(
+        _qualified("SegmentBase"), {"indexRange": f"{index_first_byte}-{index_last_byte}"}
+    )
+    ElementTree.SubElement(
+        segment_base, _qualified("Initialization"), {"range": f"0-{index_first_byte - 1}"}
+    )
+    return segment_base
+
+
+def _index_track_files(period: ElementTree.Element, folder: Path) -> None:
+    """Replace each representation's segment list with the index range of its track file."""
+    for representation in period.iter(_qualified("Representation")):
+        segment_list = representation.find(_qualified("SegmentList"))
+        track_file_name = representation.findtext(_qualified("BaseURL"))
+        if segment_list is None or not track_file_name:
+            raise ValueError(f"Representation {representation.get('id')} has no single track file")
+        position = list(representation).index(segment_list)
+        representation.remove(segment_list)
+        representation.insert(position, _segment_base(folder / track_file_name))
+
+
+def _use_on_demand_profile(root: ElementTree.Element) -> None:
+    profiles = root.get("profiles", "")
+    root.set("profiles", profiles.replace(_LIVE_PROFILE, _ON_DEMAND_PROFILE))
+
+
 def complete_manifest(manifest_path: Path, plan: ConversionPlan) -> None:
-    """Name the audio tracks, mark the default one and list the WebVTT subtitle files."""
+    """Index the track files, name the audio tracks and list the WebVTT subtitle files.
+
+    The track files must be next to ``manifest_path``. Raises OSError or ValueError when a
+    track file has no usable index, and SyntaxError when the manifest can't be parsed.
+    """
     for prefix, namespace in _MANIFEST_NAMESPACES.items():
         ElementTree.register_namespace(prefix, namespace)
     tree = ElementTree.parse(manifest_path)
-    period = tree.getroot().find(_qualified("Period"))
+    root = tree.getroot()
+    period = root.find(_qualified("Period"))
     if period is None:
         raise ValueError(f"{manifest_path.name} has no Period element")
+    _use_on_demand_profile(root)
+    _index_track_files(period, manifest_path.parent)
     adaptation_sets = {
         adaptation_set.get("id"): adaptation_set
         for adaptation_set in period.findall(_qualified("AdaptationSet"))

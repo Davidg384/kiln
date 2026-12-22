@@ -3,7 +3,7 @@
 from pathlib import Path
 
 from kiln.conversion.codecs import APPLE_CONTAINERS
-from kiln.conversion.dash import dash_muxer_args, keyframe_interval, subtitle_output_paths
+from kiln.conversion.dash import dash_muxer_args, keyframe_interval, subtitle_files
 from kiln.conversion.plan import AudioPlan, ConversionPlan, SubtitlePlan, VideoPlan
 from kiln.ffmpeg.probe import MediaInfo, StreamInfo
 
@@ -91,31 +91,62 @@ def _single_file_output_args(plan: ConversionPlan, output_path: Path) -> list[st
     return [*args, str(output_path)]
 
 
+def _dash_video_args(video: VideoPlan, container_key: str) -> list[str]:
+    args = _video_codec_args(video, container_key)
+    if video.encoder:
+        args += ["-g", str(keyframe_interval(video.fps))]
+    return args
+
+
 def _dash_output_args(plan: ConversionPlan, manifest_path: Path) -> list[str]:
     args = _stream_map_args(_audio_and_video_streams(plan))
-    if plan.video:
-        args += _video_codec_args(plan.video, plan.container.key)
-        if plan.video.encoder:
-            args += ["-g", str(keyframe_interval(plan.video.fps))]
-    else:
-        args += ["-vn"]
+    args += _dash_video_args(plan.video, plan.container.key) if plan.video else ["-vn"]
     args += _audio_codec_args(plan.audio)
     # FFmpeg finds the segment folder by searching the manifest path for "/".
     args += ["-sn", *dash_muxer_args(plan), "-f", "dash", manifest_path.as_posix()]
-    subtitle_paths = subtitle_output_paths(plan, manifest_path)
-    for subtitle, subtitle_path in zip(plan.subtitles, subtitle_paths, strict=True):
-        args += ["-map", f"0:{subtitle.stream.index}", "-c:s", "webvtt", str(subtitle_path)]
+    for subtitle_file in subtitle_files(plan):
+        subtitle_path = manifest_path.parent / subtitle_file.name
+        args += ["-map", f"0:{subtitle_file.stream_index}", "-c:s", subtitle_file.codec]
+        args += [str(subtitle_path)]
     return args
+
+
+def _input_args(ffmpeg_path: str, plan: ConversionPlan) -> list[str]:
+    args = [ffmpeg_path, *COMMON_FFMPEG_ARGS]
+    if plan.uses_gpu:
+        args += ["-hwaccel", "cuda"]
+    return args
+
+
+def build_video_sample_args(
+    ffmpeg_path: str,
+    media_info: MediaInfo,
+    plan: ConversionPlan,
+    start: float,
+    seconds: float,
+    output_path: Path,
+) -> list[str]:
+    """Arguments that encode ``seconds`` of the plan's video from ``start``, without audio."""
+    video = plan.video
+    assert video is not None
+    if plan.container.is_dash:
+        video_args = _dash_video_args(video, plan.container.key)
+    else:
+        video_args = _video_codec_args(video, plan.container.key)
+    return [
+        *_input_args(ffmpeg_path, plan),
+        *("-ss", f"{start:.3f}", "-t", f"{seconds:.3f}", "-i", str(media_info.path)),
+        *("-map", f"0:{video.stream.index}", "-an", "-sn", "-dn"),
+        *video_args,
+        *("-f", "mp4", str(output_path)),
+    ]
 
 
 def build_conversion_args(
     ffmpeg_path: str, media_info: MediaInfo, plan: ConversionPlan, output_path: Path
 ) -> list[str]:
     """Arguments for one conversion; for DASH, ``output_path`` is the manifest."""
-    args = [ffmpeg_path, *COMMON_FFMPEG_ARGS]
-    if plan.uses_gpu:
-        args += ["-hwaccel", "cuda"]
-    args += ["-i", str(media_info.path)]
+    args = [*_input_args(ffmpeg_path, plan), "-i", str(media_info.path)]
     if plan.container.is_dash:
         return args + _dash_output_args(plan, output_path)
     return args + _single_file_output_args(plan, output_path)

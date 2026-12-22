@@ -36,6 +36,8 @@ class EncodeSettings:
     preserve_10bit: bool = True
     keep_all_audio: bool = True
     keep_subtitles: bool = True
+    bflix: bool = False
+    bflix_min_saving_percent: int = 20
 
 
 @dataclass

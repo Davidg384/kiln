@@ -14,12 +14,18 @@ class QueueItemStatus(Enum):
     UNREADABLE = "Unreadable"
     PROCESSING = "Processing"
     DONE = "Done"
+    SKIPPED = "Skipped"
     FAILED = "Failed"
     CANCELLED = "Cancelled"
 
 
 FINISHED_STATUSES = frozenset(
-    {QueueItemStatus.DONE, QueueItemStatus.FAILED, QueueItemStatus.CANCELLED}
+    {
+        QueueItemStatus.DONE,
+        QueueItemStatus.SKIPPED,
+        QueueItemStatus.FAILED,
+        QueueItemStatus.CANCELLED,
+    }
 )
 
 
