@@ -409,6 +409,6 @@ def test_unpublishable_replacement_reports_an_error_and_keeps_the_previous_expor
     source, output_folder = old_webm_export
     (output_folder / "track-1.mp4").mkdir()
     _, result = _run_recording_progress(_overwriting_dash_request(source, tools), tools)
-    assert result.error and "Could not replace the previous output" in result.error
+    assert result.error and "Could not put the new output in place" in result.error
     assert _file_contents(output_folder) == OLD_WEBM_EXPORT
     assert (output_folder / "track-1.mp4").is_dir()

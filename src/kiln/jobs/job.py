@@ -4,8 +4,10 @@ import contextlib
 import dataclasses
 import functools
 import shutil
+import tempfile
 import threading
 import time
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -40,6 +42,7 @@ from kiln.conversion.track_extraction import (
 from kiln.ffmpeg.executables import FFmpegTools
 from kiln.ffmpeg.probe import MediaInfo, StreamInfo
 from kiln.ffmpeg.process import FFmpegProgress, run_ffmpeg
+from kiln.files.drives import is_network_path
 from kiln.files.output_paths import (
     available_output_path,
     conversion_output_path,
@@ -61,6 +64,7 @@ from kiln.ocr.tools import OcrTools
 from kiln.settings import EncodeSettings, OutputSettings
 
 _EXTRACTION_PROGRESS_WEIGHT = 0.15
+_PENDING_MANIFEST_FILE_NAME = "manifest.pending"
 _OCR_SPEED = 40.0  # Seconds of video seconv reads per second, per subtitle track.
 
 ProgressCallback = Callable[[float, str], None]
@@ -301,6 +305,50 @@ def _complete_dash_manifest(manifest_path: Path, plan: ConversionPlan) -> str | 
     return None
 
 
+def _dash_working_folder(media_info: MediaInfo, output_folder: Path) -> Path:
+    """Where FFmpeg writes a DASH export.
+
+    FFmpeg replaces its manifest again and again while it writes, which fails on a network
+    share when something there, such as a media server's scan, has the manifest open. So
+    for a share it writes on this computer when there is room, and the export is copied over.
+    """
+    local_root = Path(tempfile.gettempdir())
+    if (
+        is_network_path(output_folder)
+        and shutil.disk_usage(local_root).free > 2 * media_info.file_size
+    ):
+        return local_root / f"kiln-dash-{uuid.uuid4().hex}"
+    return available_output_path(output_folder / WORKING_FOLDER_NAME, overwrite=False)
+
+
+def _copy_beside_output(working_folder: Path, output_folder: Path) -> tuple[Path, Path]:
+    """The working folder inside ``output_folder`` and its manifest, copying one written elsewhere.
+
+    The manifest is copied last, under a name programs that look for manifests ignore.
+    """
+    if working_folder.parent == output_folder:
+        return working_folder, working_folder / FFMPEG_MANIFEST_FILE_NAME
+    staging_folder = available_output_path(output_folder / WORKING_FOLDER_NAME, overwrite=False)
+    pending_manifest = staging_folder / _PENDING_MANIFEST_FILE_NAME
+    files = [path for path in working_folder.iterdir() if path.is_file()]
+    copies = [
+        (path, staging_folder / path.name)
+        for path in files
+        if path.name != FFMPEG_MANIFEST_FILE_NAME
+    ]
+    copies.append((working_folder / FFMPEG_MANIFEST_FILE_NAME, pending_manifest))
+    try:
+        staging_folder.mkdir()
+        for origin, destination in copies:
+            shutil.copyfile(origin, destination)
+    except OSError:
+        shutil.rmtree(staging_folder, ignore_errors=True)
+        raise
+    finally:
+        shutil.rmtree(working_folder, ignore_errors=True)
+    return staging_folder, pending_manifest
+
+
 def _dash_conversion_step(
     request: JobRequest,
     context: JobContext,
@@ -315,7 +363,7 @@ def _dash_conversion_step(
     )
     # FFmpeg writes into a working folder under another manifest name, so that a manifest.mpd
     # only ever exists once the export is complete. It is moved into place last.
-    working_folder = available_output_path(output_folder / WORKING_FOLDER_NAME, overwrite=False)
+    working_folder = _dash_working_folder(request.media_info, output_folder)
     working_manifest_path = working_folder / FFMPEG_MANIFEST_FILE_NAME
     args = build_conversion_args(
         context.tools.ffmpeg_path, request.media_info, plan, working_manifest_path
@@ -372,11 +420,12 @@ def _publish_working_folder(step: _FFmpegStep) -> None:
     if step.working_folder is None or step.output_folder is None:
         return
     try:
+        working_folder, manifest = _copy_beside_output(step.working_folder, step.output_folder)
         replace_output_files(
-            step.working_folder,
+            working_folder,
             step.output_folder,
             generated_files(step.output_folder),
-            completion_file=step.working_folder / FFMPEG_MANIFEST_FILE_NAME,
+            completion_file=manifest,
             completion_name=MANIFEST_FILE_NAME,
         )
     except OSError:
@@ -566,7 +615,7 @@ def _run_steps(
         try:
             _publish_working_folder(step)
         except OSError as exc:
-            result.error = f"Could not replace the previous output: {exc}"
+            result.error = f"Could not put the new output in place: {exc}"
             return
         result.output_paths.extend(step.output_paths)
         result.output_size += _size_on_disk(step)

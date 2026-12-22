@@ -170,6 +170,14 @@ above, and those of Kiln's older WebM exports (`init-stream*.webm`,
 `chunk-stream*.webm`), are replaced or removed, and anything else in the folder
 is left alone.
 
+On a network share (a `\\server\share` path or a mapped network drive on
+Windows), FFmpeg writes the export in the local temporary folder instead, when
+it has room for twice the source's size. While it writes, FFmpeg replaces its
+manifest again and again, and that fails when something on the share, such as
+a media server scanning the library, has the manifest open. Kiln then copies
+the finished files into `.kiln-partial` on the share, with the manifest last
+under the name `manifest.pending`, and moves them into place as above.
+
 The manifest marks the source's default audio track as the main one and keeps
 track titles as labels, so players can show names like "English 5.1". Forced
 subtitles get the `forced-subtitle` role. Image
@@ -344,6 +352,7 @@ Everything outside `gui/` is Qt-free.
 | `files/video_scanner.py` | Finding video files in a folder |
 | `files/output_paths.py` | Where outputs are written |
 | `files/output_replacement.py` | Swapping previous output files for new ones |
+| `files/drives.py` | Telling network folders from local ones |
 | `jobs/job.py` | Runs one queued file: extract, convert, delete the source |
 | `jobs/bflix_job.py` | The Bflix steps before converting: decide, check the size, OCR, skip |
 | `jobs/size_check.py` | Encoding size check samples and comparing them with the source |

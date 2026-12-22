@@ -3,6 +3,7 @@
 import struct
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -184,3 +185,54 @@ def test_estimate_includes_a_time_that_is_rough_until_the_encoder_is_measured(
     copying = estimate_job(_plain_request(source, video_codec="copy"), context)
     assert copying.seconds is not None and copying.seconds < rough.seconds / 10
     assert copying.seconds_measured
+
+
+def _run_dash_job_to_a_share(
+    monkeypatch: pytest.MonkeyPatch, source: Path, free_bytes: int
+) -> tuple[JobResult, list[Path]]:
+    """A DASH job whose output folder counts as a network share."""
+    manifests: list[Path] = []
+
+    def write_dash_outputs(args: list[str], *_: object) -> FFmpegRunResult:
+        ffmpeg_manifest = Path(args[args.index("dash") + 1])
+        manifests.append(ffmpeg_manifest)
+        ffmpeg_manifest.write_text(VALID_MANIFEST, encoding="utf-8")
+        (ffmpeg_manifest.parent / "track-0.mp4").write_bytes(INDEXED_TRACK)
+        return FFmpegRunResult(returncode=0, cancelled=False, error_output="")
+
+    monkeypatch.setattr(job, "run_ffmpeg", write_dash_outputs)
+    monkeypatch.setattr(job, "is_network_path", lambda path: path == _export_folder(source))
+    monkeypatch.setattr(job.shutil, "disk_usage", lambda _path: SimpleNamespace(free=free_bytes))
+    local = source.parent / "local temp"
+    local.mkdir()
+    monkeypatch.setattr(job.tempfile, "gettempdir", lambda: str(local))
+    request = JobRequest(
+        media_info=make_media_info(video_stream(0), audio_stream(1), path=str(source)),
+        encode_settings=EncodeSettings(container="dash", video_codec="h264", use_gpu=False),
+        output_settings=OutputSettings(delete_source=False, overwrite=True),
+    )
+    context = JobContext(FFmpegTools("ffmpeg", "ffprobe"))
+    return run_job(request, context, lambda *_: None, threading.Event()), manifests
+
+
+def test_a_dash_export_to_a_share_is_written_locally_and_copied_over(
+    monkeypatch: pytest.MonkeyPatch, source: Path
+) -> None:
+    result, (manifest,) = _run_dash_job_to_a_share(monkeypatch, source, free_bytes=10**12)
+
+    assert result.succeeded, result.error
+    assert manifest.parent.parent == source.parent / "local temp"
+    export_folder = _export_folder(source)
+    assert sorted(_folder_contents(export_folder)) == ["manifest.mpd", "track-0.mp4"]
+    assert b'indexRange="124-167"' in (export_folder / "manifest.mpd").read_bytes()
+    assert list((source.parent / "local temp").iterdir()) == []
+
+
+def test_without_local_room_a_dash_export_to_a_share_is_written_there(
+    monkeypatch: pytest.MonkeyPatch, source: Path
+) -> None:
+    result, (manifest,) = _run_dash_job_to_a_share(monkeypatch, source, free_bytes=10)
+
+    assert result.succeeded, result.error
+    assert manifest.parent.parent == _export_folder(source)
+    assert sorted(_folder_contents(_export_folder(source))) == ["manifest.mpd", "track-0.mp4"]
