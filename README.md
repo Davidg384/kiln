@@ -17,8 +17,12 @@ uses FFmpeg for the encoding and PySide6 (Qt) for the interface.
   for the whole queue.
 - **Video codecs**: AV1 (SVT-AV1 and libaom), VP9, H.265/HEVC, H.264, Apple
   ProRes, MPEG-4 Part 2 (Xvid), or copying the stream unchanged.
-- **Containers**: MP4, MKV, WebM, MOV, M4V and AVI. Only codecs the container
-  can hold are offered.
+- **Containers**: MP4, MKV, WebM, MOV, M4V and AVI, plus DASH streams for web
+  players. Only codecs the container can hold are offered.
+- **DASH streaming output** for web players such as dash.js and react-player.
+  Video is AV1 or VP9 and audio is Opus, in WebM segments. Each audio language
+  becomes its own selectable track, and text subtitles become WebVTT files
+  listed in the manifest. See [Playing DASH output in a web page](#playing-dash-output-in-a-web-page).
 - **Compression slider** from "visually lossless" to "smallest file". It maps
   onto each encoder's CRF/CQ range, or onto the profile for ProRes. A separate
   speed slider picks the encoder preset.
@@ -37,11 +41,55 @@ uses FFmpeg for the encoding and PySide6 (Qt) for the interface.
 - **Optional resizing** (2160p–480p, never upscaled) and frame-rate capping.
   10-bit sources stay 10-bit when the codec supports it.
 - **Subtitles** are kept when the container allows. They are converted to
-  mov_text for MP4/MOV and to WebVTT for WebM.
+  mov_text for MP4/MOV and to WebVTT for WebM and DASH.
 - **Delete sources after success**, to the Recycle Bin by default. A source is
   only removed when every output was written.
 
 Settings are saved to `%APPDATA%\Kiln\settings.json`.
+
+## Playing DASH output in a web page
+
+Choose **DASH stream (WebM)** as the container. Each video becomes a folder
+named like the source (plus the file name suffix) that holds:
+
+- `manifest.mpd`, which the player loads
+- `init-stream*.webm` and `chunk-stream*.webm`, about 4 seconds each
+- `subtitle-<track>.<language>.vtt` for each text subtitle track
+
+The manifest marks the source's default audio track as the main one and keeps
+track titles as labels, so players can show names like "English 5.1". Image
+subtitles (such as Blu-ray PGS) can't be converted to WebVTT and are left out
+with a warning.
+
+Upload the whole folder to a web server and point the player at the manifest.
+Opening it from disk (`file://`) doesn't work. With
+[dash.js](https://github.com/Dash-Industry-Forum/dash.js):
+
+```js
+const player = dashjs.MediaPlayer().create();
+player.initialize(videoElement, "/videos/Film night_converted/manifest.mpd", false);
+
+player.getTracksFor("audio");              // one entry per language: lang, labels, roles
+player.setCurrentTrack(audioTrack);        // switch audio language
+player.setTextTrack(0);                    // show the first subtitle track (-1 hides them)
+```
+
+The subtitles also show up in the browser's own subtitles menu, but switching
+audio languages needs your own control that calls `setCurrentTrack`.
+
+[react-player](https://github.com/cookpete/react-player) plays DASH through
+dash.js:
+
+```jsx
+<ReactPlayer src="/videos/Film night_converted/manifest.mpd" controls />
+```
+
+Its docs don't describe how to reach the dash.js player to switch audio
+tracks, so check that against the react-player version you use.
+
+Tested with dash.js 5.3 in Chrome. Firefox also plays AV1 and Opus in WebM.
+Safari's support for AV1 and WebM depends on the device, so test there if it
+matters to you.
 
 ## Requirements
 
@@ -108,6 +156,7 @@ Everything outside `gui/` is Qt-free.
 | `conversion/codecs.py` | Encoders, codecs, containers and what they accept |
 | `conversion/plan.py` | Decides streams, encoders and filters for one file |
 | `conversion/arguments.py` | Turns a conversion plan into FFmpeg arguments |
+| `conversion/dash.py` | DASH muxer arguments, WebVTT subtitle files and manifest track details |
 | `conversion/track_extraction.py` | Names and FFmpeg arguments for MKV track extraction |
 | `conversion/size_estimate.py` | Output-size estimates |
 | `files/video_scanner.py` | Finding video files in a folder |

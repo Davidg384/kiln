@@ -1,6 +1,8 @@
 """Processing one queued file: track extraction, conversion and source clean-up."""
 
 import dataclasses
+import functools
+import shutil
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -9,6 +11,7 @@ from pathlib import Path
 from send2trash import send2trash
 
 from kiln.conversion.arguments import build_conversion_args
+from kiln.conversion.dash import MANIFEST_FILE_NAME, complete_manifest, subtitle_output_paths
 from kiln.conversion.plan import ConversionPlan, PlanError, plan_conversion
 from kiln.conversion.size_estimate import estimate_conversion_size, estimate_extraction_size
 from kiln.conversion.track_extraction import (
@@ -23,6 +26,7 @@ from kiln.ffmpeg.process import FFmpegProgress, run_ffmpeg
 from kiln.files.output_paths import (
     available_output_path,
     conversion_output_path,
+    dash_output_directory,
     is_same_path,
     tracks_directory,
 )
@@ -89,6 +93,7 @@ class JobResult:
     ffmpeg_error_output: str = ""
     cancelled: bool = False
     source_deleted: bool = False
+    output_size: int = 0
 
     @property
     def succeeded(self) -> bool:
@@ -101,6 +106,9 @@ class _FFmpegStep:
     args: list[str]
     output_paths: list[Path]
     progress_weight: float
+    output_folder: Path | None = None
+    created_output_folder: bool = False
+    finish: Callable[[], None] | None = None
 
 
 def estimate_job(request: JobRequest, context: JobContext) -> SizeEstimate:
@@ -143,6 +151,8 @@ def _conversion_step(
 ) -> _FFmpegStep:
     plan = request.plan_conversion(context)
     warnings.extend(plan.warnings)
+    if plan.container.is_dash:
+        return _dash_conversion_step(request, context, plan, progress_weight, warnings)
     source = request.media_info.path
     output_path = conversion_output_path(
         source, request.source_root, request.output_settings, plan.container.extension
@@ -151,8 +161,44 @@ def _conversion_step(
         output_path, request.output_settings.overwrite, protected_path=source
     )
     args = build_conversion_args(context.tools.ffmpeg_path, request.media_info, plan, output_path)
-    label = "Encoding (GPU)" if plan.uses_gpu else "Encoding"
-    return _FFmpegStep(label, args, [output_path], progress_weight)
+    return _FFmpegStep(_encoding_label(plan), args, [output_path], progress_weight)
+
+
+def _encoding_label(plan: ConversionPlan) -> str:
+    return "Encoding (GPU)" if plan.uses_gpu else "Encoding"
+
+
+def _complete_dash_manifest(manifest_path: Path, plan: ConversionPlan, warnings: list[str]) -> None:
+    try:
+        complete_manifest(manifest_path, plan)
+    except (OSError, ValueError, SyntaxError) as exc:
+        warnings.append(f"Could not add subtitles and track names to the DASH manifest: {exc}")
+
+
+def _dash_conversion_step(
+    request: JobRequest,
+    context: JobContext,
+    plan: ConversionPlan,
+    progress_weight: float,
+    warnings: list[str],
+) -> _FFmpegStep:
+    source = request.media_info.path
+    output_folder = available_output_path(
+        dash_output_directory(source, request.source_root, request.output_settings),
+        request.output_settings.overwrite,
+        protected_path=source,
+    )
+    manifest_path = output_folder / MANIFEST_FILE_NAME
+    args = build_conversion_args(context.tools.ffmpeg_path, request.media_info, plan, manifest_path)
+    return _FFmpegStep(
+        _encoding_label(plan),
+        args,
+        [manifest_path, *subtitle_output_paths(plan, manifest_path)],
+        progress_weight,
+        output_folder=output_folder,
+        created_output_folder=not output_folder.exists(),
+        finish=functools.partial(_complete_dash_manifest, manifest_path, plan, warnings),
+    )
 
 
 def _plan_steps(request: JobRequest, context: JobContext, warnings: list[str]) -> list[_FFmpegStep]:
@@ -166,9 +212,20 @@ def _plan_steps(request: JobRequest, context: JobContext, warnings: list[str]) -
     return steps
 
 
-def _delete_partial_outputs(paths: list[Path]) -> None:
-    for path in paths:
+def _delete_partial_outputs(step: _FFmpegStep) -> None:
+    if step.output_folder is not None and step.created_output_folder:
+        shutil.rmtree(step.output_folder, ignore_errors=True)
+        return
+    for path in step.output_paths:
         path.unlink(missing_ok=True)
+
+
+def _size_on_disk(step: _FFmpegStep) -> int:
+    if step.output_folder is not None:
+        written_files = [path for path in step.output_folder.rglob("*") if path.is_file()]
+    else:
+        written_files = [path for path in step.output_paths if path.is_file()]
+    return sum(path.stat().st_size for path in written_files)
 
 
 def _delete_source(source: Path, output_paths: list[Path], use_recycle_bin: bool) -> None:
@@ -225,13 +282,16 @@ def run_job(
         on_progress(completed_weight, step.label)
         run_result = run_ffmpeg(step.args, report_step_progress, cancel_event)
         if not run_result.succeeded:
-            _delete_partial_outputs(step.output_paths)
+            _delete_partial_outputs(step)
             result.cancelled = run_result.cancelled
             if not run_result.cancelled:
                 result.error = _last_error_line(run_result.error_output, run_result.returncode)
             result.ffmpeg_error_output = run_result.error_output
             return result
+        if step.finish is not None:
+            step.finish()
         result.output_paths.extend(step.output_paths)
+        result.output_size += _size_on_disk(step)
         completed_weight += step.progress_weight
 
     on_progress(1.0, "Done")

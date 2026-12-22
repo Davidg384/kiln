@@ -35,6 +35,11 @@ def conversion_output_path(
     return path
 
 
+def dash_output_directory(source: Path, source_root: Path | None, settings: OutputSettings) -> Path:
+    directory = output_directory(source, source_root, settings)
+    return directory / f"{source.stem}{settings.filename_suffix}"
+
+
 def tracks_directory(source: Path, source_root: Path | None, settings: OutputSettings) -> Path:
     return output_directory(source, source_root, settings) / f"{source.stem} tracks"
 

@@ -131,9 +131,7 @@ class QueueController(QObject):
         item.status = QueueItemStatus.DONE
         item.progress = 1.0
         item.output_paths = result.output_paths
-        item.output_size = sum(
-            path.stat().st_size for path in result.output_paths if path.is_file()
-        )
+        item.output_size = result.output_size
         item.status_message = "Done · source deleted" if result.source_deleted else "Done"
         for path in result.output_paths:
             self.log_message.emit(f"  ✔ {path}")

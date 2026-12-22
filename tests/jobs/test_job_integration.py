@@ -2,6 +2,7 @@
 
 import subprocess
 import threading
+import xml.etree.ElementTree as ElementTree
 from pathlib import Path
 
 import pytest
@@ -126,3 +127,93 @@ def test_cancel_stops_the_job(tmp_path: Path, tools: FFmpegTools, sample_mkv: Pa
     assert result.cancelled or result.succeeded
     if result.cancelled:
         assert not (sample_mkv.parent / "sample_converted.mkv").exists()
+
+
+@pytest.fixture
+def multilingual_mkv(tmp_path: Path, tools: FFmpegTools) -> Path:
+    subtitles = tmp_path / "subtitles.srt"
+    subtitles.write_text("1\n00:00:00,500 --> 00:00:01,500\nHello\n", encoding="utf-8")
+    path = tmp_path / "in" / "film.mkv"
+    path.parent.mkdir()
+    subprocess.run(
+        [
+            tools.ffmpeg_path,
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=320x240:r=24:d=2",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=f=440:d=2",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=f=660:d=2",
+            "-i",
+            str(subtitles),
+            *("-map", "0", "-map", "1", "-map", "2", "-map", "3"),
+            *("-c:v", "libx264", "-c:a", "aac", "-c:s", "srt"),
+            *("-metadata:s:a:0", "language=eng", "-metadata:s:a:0", "title=English"),
+            *("-metadata:s:a:1", "language=jpn", "-metadata:s:s:0", "language=eng"),
+            str(path),
+        ],
+        check=True,
+    )
+    return path
+
+
+def test_dash_output_has_selectable_audio_and_subtitles(
+    tmp_path: Path, tools: FFmpegTools, multilingual_mkv: Path
+) -> None:
+    media_info = probe_media_file(tools.ffprobe_path, multilingual_mkv)
+    request = JobRequest(
+        media_info=media_info,
+        encode_settings=EncodeSettings(
+            container="dash", video_codec="svt-av1", speed=0, use_gpu=False
+        ),
+        output_settings=OutputSettings(output_dir=str(tmp_path / "out")),
+        source_root=multilingual_mkv.parent,
+    )
+    _, result = _run_recording_progress(request, tools)
+    assert result.succeeded, result.error
+
+    output_folder = tmp_path / "out" / "film_converted"
+    manifest_path = output_folder / "manifest.mpd"
+    subtitle_path = output_folder / "subtitle-3.eng.vtt"
+    assert result.output_paths == [manifest_path, subtitle_path]
+    assert subtitle_path.read_text(encoding="utf-8").startswith("WEBVTT")
+    assert result.output_size > manifest_path.stat().st_size * 3
+
+    namespace = "{urn:mpeg:dash:schema:mpd:2011}"
+    adaptation_sets = list(
+        ElementTree.parse(manifest_path).getroot().iter(f"{namespace}AdaptationSet")
+    )
+    assert [(a.get("contentType"), a.get("lang")) for a in adaptation_sets] == [
+        ("video", None),
+        ("audio", "eng"),
+        ("audio", "jpn"),
+        ("text", "eng"),
+    ]
+    assert adaptation_sets[1].findtext(f"{namespace}Label") == "English"
+    segment_files = [path.name for path in output_folder.glob("chunk-stream*.webm")]
+    assert segment_files
+
+
+def test_failed_dash_job_removes_its_output_folder(
+    tmp_path: Path, tools: FFmpegTools, multilingual_mkv: Path
+) -> None:
+    media_info = probe_media_file(tools.ffprobe_path, multilingual_mkv)
+    request = JobRequest(
+        media_info=media_info,
+        encode_settings=EncodeSettings(container="dash", video_codec="vp9", use_gpu=False),
+        output_settings=OutputSettings(),
+    )
+    multilingual_mkv.write_bytes(b"not a video any more")
+    _, result = _run_recording_progress(request, tools)
+    assert not result.succeeded
+    assert not (multilingual_mkv.parent / "film_converted").exists()
+    assert multilingual_mkv.exists()

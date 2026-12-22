@@ -341,6 +341,7 @@ class Container:
     text_subtitle_codec: str | None
     keeps_image_subtitles: bool = False
     extra_args: tuple[str, ...] = ()
+    is_dash: bool = False
 
     def accepts_video(self, family: str | None) -> bool:
         return self.video_families is None or family in self.video_families
@@ -425,6 +426,17 @@ CONTAINERS: dict[str, Container] = {
             audio_families=frozenset({"mp3", "ac3", "pcm_s16le"}),
             default_audio="mp3",
             text_subtitle_codec=None,
+        ),
+        Container(
+            key="dash",
+            label="DASH stream (WebM)",
+            extension=".mpd",
+            muxer="dash",
+            video_families=frozenset({"av1", "vp9"}),
+            audio_families=frozenset({"opus", "vorbis"}),
+            default_audio="opus",
+            text_subtitle_codec="webvtt",
+            is_dash=True,
         ),
     )
 }

@@ -11,3 +11,13 @@ def test_find_video_files(tmp_path: Path) -> None:
     assert [path.name for path in top_level] == ["a.mp4", "b.MKV"]
     everything = find_video_files(tmp_path, recursive=True)
     assert [path.name for path in everything] == ["a.mp4", "b.MKV", "c.webm"]
+
+
+def test_find_video_files_skips_dash_output_folders(tmp_path: Path) -> None:
+    dash_folder = tmp_path / "movie_converted"
+    dash_folder.mkdir()
+    for name in ("manifest.mpd", "init-stream0.webm", "chunk-stream0-00001.webm"):
+        (dash_folder / name).touch()
+    (tmp_path / "movie.mkv").touch()
+    found = find_video_files(tmp_path, recursive=True)
+    assert [path.name for path in found] == ["movie.mkv"]
