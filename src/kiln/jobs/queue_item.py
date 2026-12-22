@@ -5,7 +5,7 @@ from enum import Enum
 from pathlib import Path
 
 from kiln.ffmpeg.probe import MediaInfo
-from kiln.jobs.job import SizeEstimate
+from kiln.jobs.job import JobEstimate
 
 
 class QueueItemStatus(Enum):
@@ -39,7 +39,7 @@ class QueueItem:
     status: QueueItemStatus = QueueItemStatus.PROBING
     progress: float = 0.0
     status_message: str = ""
-    size_estimate: SizeEstimate | None = None
+    estimate: JobEstimate | None = None
     output_paths: list[Path] = field(default_factory=list)
     output_size: int | None = None
     selected_tracks: frozenset[int] | None = None

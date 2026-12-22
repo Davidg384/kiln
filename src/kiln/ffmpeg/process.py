@@ -29,6 +29,10 @@ class FFmpegRunResult:
     def succeeded(self) -> bool:
         return self.returncode == 0 and not self.cancelled
 
+    def last_error_line(self) -> str:
+        lines = [line for line in self.error_output.splitlines() if line.strip()]
+        return lines[-1] if lines else f"FFmpeg exited with code {self.returncode}"
+
 
 def _parse_progress_number(text: str) -> float | None:
     try:
@@ -81,7 +85,7 @@ def run_ffmpeg(
     )
     stderr_reader.start()
     cancel_watcher = threading.Thread(
-        target=_kill_when_cancelled, args=(process, cancel_event), daemon=True
+        target=kill_when_cancelled, args=(process, cancel_event), daemon=True
     )
     cancel_watcher.start()
 
@@ -96,7 +100,7 @@ def run_ffmpeg(
     return FFmpegRunResult(returncode, cancelled, "".join(stderr_tail).strip())
 
 
-def _kill_when_cancelled(process: subprocess.Popen[str], cancel_event: threading.Event) -> None:
+def kill_when_cancelled(process: subprocess.Popen[str], cancel_event: threading.Event) -> None:
     while process.poll() is None:
         if cancel_event.wait(_CANCEL_POLL_SECONDS):
             process.kill()

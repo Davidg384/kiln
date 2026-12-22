@@ -9,9 +9,9 @@ from pathlib import Path
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, QPersistentModelIndex, Qt, Signal
 from PySide6.QtGui import QColor
 
-from kiln.formatting import format_duration, format_size, format_size_change
+from kiln.formatting import format_duration, format_frame_rate, format_size, format_size_change
 from kiln.gui import theme
-from kiln.jobs.job import SizeEstimate
+from kiln.jobs.job import JobEstimate
 from kiln.jobs.queue_item import QueueItem, QueueItemStatus
 
 ModelIndex = QModelIndex | QPersistentModelIndex
@@ -23,8 +23,9 @@ class QueueColumn(IntEnum):
     DURATION = 2
     VIDEO = 3
     ESTIMATE = 4
-    OUTPUT = 5
-    STATUS = 6
+    TIME_ESTIMATE = 5
+    OUTPUT = 6
+    STATUS = 7
 
 
 COLUMN_TITLES = {
@@ -33,6 +34,7 @@ COLUMN_TITLES = {
     QueueColumn.DURATION: "Duration",
     QueueColumn.VIDEO: "Video",
     QueueColumn.ESTIMATE: "Est. output",
+    QueueColumn.TIME_ESTIMATE: "Est. time",
     QueueColumn.OUTPUT: "Output",
     QueueColumn.STATUS: "Status",
 }
@@ -46,7 +48,7 @@ _STATUS_COLORS = {
     QueueItemStatus.PROBING: theme.MUTED,
 }
 _MUTED_COLUMNS = (QueueColumn.SIZE, QueueColumn.DURATION, QueueColumn.VIDEO)
-_RIGHT_ALIGNED_COLUMNS = (QueueColumn.SIZE, QueueColumn.DURATION)
+_RIGHT_ALIGNED_COLUMNS = (QueueColumn.SIZE, QueueColumn.DURATION, QueueColumn.TIME_ESTIMATE)
 _MISSING_VALUE = "—"
 
 
@@ -59,6 +61,8 @@ class QueueTotals:
     estimated_source_size: int
     output_size: int
     output_source_size: int
+    estimated_seconds: float = 0.0
+    seconds_measured: bool = True
 
 
 def _video_summary(item: QueueItem) -> str:
@@ -66,7 +70,7 @@ def _video_summary(item: QueueItem) -> str:
     if video is None:
         return "audio only" if item.media_info else _MISSING_VALUE
     width, height = video.display_size
-    return f"{video.codec} · {width}×{height}"
+    return f"{video.codec} · {width}×{height} · {format_frame_rate(video.fps)}"
 
 
 def _size_with_change(source_size: int, size: int | None) -> str:
@@ -77,12 +81,27 @@ def _size_with_change(source_size: int, size: int | None) -> str:
 
 
 def _estimate_text(item: QueueItem) -> str:
-    estimate = item.size_estimate
+    estimate = item.estimate
     if estimate is None:
         return _MISSING_VALUE
     if estimate.size is None:
         return "Not possible"
     return "≈ " + _size_with_change(item.source_size, estimate.size)
+
+
+def _time_estimate_text(item: QueueItem) -> str:
+    estimate = item.estimate
+    if item.is_finished or estimate is None or estimate.seconds is None:
+        return _MISSING_VALUE
+    return "≈ " + format_duration(estimate.seconds)
+
+
+def _waiting_time_estimates(items: Iterable[QueueItem]) -> list[JobEstimate]:
+    return [
+        item.estimate
+        for item in items
+        if not item.is_finished and item.estimate and item.estimate.seconds is not None
+    ]
 
 
 class QueueModel(QAbstractTableModel):
@@ -136,6 +155,8 @@ class QueueModel(QAbstractTableModel):
             return _video_summary(item)
         if column == QueueColumn.ESTIMATE:
             return _estimate_text(item)
+        if column == QueueColumn.TIME_ESTIMATE:
+            return _time_estimate_text(item)
         if column == QueueColumn.OUTPUT:
             return _size_with_change(item.source_size, item.output_size)
         return item.status_message or item.status.value
@@ -144,10 +165,14 @@ class QueueModel(QAbstractTableModel):
         if column == QueueColumn.FILE:
             track_note = "" if item.selected_tracks is None else "\nCustom track selection"
             return f"{item.source_path}{track_note}"
-        if column == QueueColumn.ESTIMATE and item.size_estimate:
-            estimate = item.size_estimate
+        if column == QueueColumn.ESTIMATE and item.estimate:
+            estimate = item.estimate
             lines = [estimate.error] if estimate.error else []
             return "\n".join(lines + list(estimate.warnings)) or None
+        if column == QueueColumn.TIME_ESTIMATE and item.estimate and item.estimate.seconds:
+            if item.estimate.seconds_measured:
+                return "Based on how fast this computer encoded earlier files"
+            return "Rough: Kiln hasn't timed this encoder and speed on this computer yet"
         if column == QueueColumn.OUTPUT and item.output_paths:
             return "\n".join(str(path) for path in item.output_paths)
         if column == QueueColumn.STATUS and item.status_message:
@@ -155,7 +180,7 @@ class QueueModel(QAbstractTableModel):
         return None
 
     def _foreground_color(self, item: QueueItem, column: QueueColumn) -> QColor | None:
-        estimate = item.size_estimate
+        estimate = item.estimate
         if column == QueueColumn.ESTIMATE and estimate and estimate.error:
             return QColor(theme.DANGER)
         if column == QueueColumn.ESTIMATE and estimate and estimate.warnings:
@@ -224,33 +249,35 @@ class QueueModel(QAbstractTableModel):
     def next_ready_item(self) -> QueueItem | None:
         return next((item for item in self._items if item.status is QueueItemStatus.READY), None)
 
-    def update_estimates(self, estimate_item: Callable[[QueueItem], SizeEstimate | None]) -> None:
+    def update_estimates(self, estimate_item: Callable[[QueueItem], JobEstimate | None]) -> None:
         for item in self._items:
             if item.media_info is not None and not item.is_finished:
-                item.size_estimate = estimate_item(item)
+                item.estimate = estimate_item(item)
         if self._items:
             last_row = len(self._items) - 1
             self.dataChanged.emit(
-                self.index(0, QueueColumn.ESTIMATE), self.index(last_row, QueueColumn.ESTIMATE)
+                self.index(0, QueueColumn.ESTIMATE),
+                self.index(last_row, QueueColumn.TIME_ESTIMATE),
             )
 
     def totals(self) -> QueueTotals:
         estimated_items = [
-            item
-            for item in self._items
-            if item.size_estimate and item.size_estimate.size is not None
+            item for item in self._items if item.estimate and item.estimate.size is not None
         ]
         done_items = [item for item in self._items if item.status is QueueItemStatus.DONE]
+        time_estimates = _waiting_time_estimates(self._items)
         return QueueTotals(
             count=len(self._items),
             done=len(done_items),
             source_size=sum(item.source_size for item in self._items),
             estimated_size=sum(
-                item.size_estimate.size or 0 for item in estimated_items if item.size_estimate
+                item.estimate.size or 0 for item in estimated_items if item.estimate
             ),
             estimated_source_size=sum(item.source_size for item in estimated_items),
             output_size=sum(item.output_size or 0 for item in done_items),
             output_source_size=sum(item.source_size for item in done_items),
+            estimated_seconds=sum(estimate.seconds or 0.0 for estimate in time_estimates),
+            seconds_measured=all(estimate.seconds_measured for estimate in time_estimates),
         )
 
     def _emit_totals(self, *_: object) -> None:

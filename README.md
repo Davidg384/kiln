@@ -10,17 +10,21 @@ uses FFmpeg for the encoding and PySide6 (Qt) for the interface.
 - **Add videos** one file at a time, or open a folder (with or without its
   sub-folders) and use **Add All**, **Add Checked** or double-click. You can
   also drop files and folders onto the window.
-- **Queue** with reordering, removal, requeueing, per-file progress and an
-  overall progress bar with an ETA. You can add files while the queue is
-  running.
+- **Queue** with reordering, removal, requeueing, per-file progress (with the
+  encoding fps and speed) and an overall progress bar with the time left. You
+  can add files while the queue is running. **Open Folder** shows the selected
+  file's output in Explorer, or the folder it will be written to.
 - **Sizes** for each file (source, estimated output, actual output) and totals
   for the whole queue.
+- **Time estimates** for each file and for the whole queue before you start.
+  See [About the estimates](#about-the-estimates).
 - **Video codecs**: AV1 (SVT-AV1 and libaom), VP9, H.265/HEVC, H.264, Apple
   ProRes, MPEG-4 Part 2 (Xvid), or copying the stream unchanged.
 - **Containers**: MP4, MKV, WebM, MOV, M4V and AVI, plus DASH streams for web
   players. Only codecs the container can hold are offered.
 - **Bflix preset** that decides per file how to make it stream in a browser,
-  with the least disk space and without silently losing a track. See
+  with the least disk space and without silently losing a track. Image
+  subtitles (DVD, Blu-ray) can be read as text with OCR. See
   [The Bflix preset](#the-bflix-preset).
 - **DASH export** for web players such as dash.js and react-player. Video is
   AV1 or H.264 and audio is AAC, with one MP4 file per track. Each audio
@@ -45,8 +49,9 @@ uses FFmpeg for the encoding and PySide6 (Qt) for the interface.
   10-bit sources stay 10-bit when the codec supports it.
 - **Subtitles** are kept when the container allows. They are converted to
   mov_text for MP4/MOV and to WebVTT for WebM and DASH.
-- **Delete sources after success**, to the Recycle Bin by default. A source is
-  only removed when every output was written. A DASH export whose manifest
+- **Source files are kept** unless you choose, under **After processing**, to
+  move them to the Recycle Bin or delete them permanently after success. A source
+  is only removed when every output was written. A DASH export whose manifest
   can't be finished counts as failed.
 
 Settings are saved to `%APPDATA%\Kiln\settings.json`.
@@ -69,8 +74,9 @@ video is encoded.
 | A resolution or frame-rate change | Encoded to AV1 |
 | AAC audio | Copied |
 | Other audio | Encoded to AAC, keeping up to 7.1 channels |
-| Image subtitles (DVD, Blu-ray PGS) beside text ones | Left out with a warning, and the source is kept |
-| Only image subtitles | Skipped: nothing is written and the source is left alone |
+| Image subtitles (DVD VobSub, Blu-ray PGS), with [OCR](#image-subtitles-and-ocr) set up for their language | Read as text into WebVTT, and the source is kept |
+| Other image subtitles beside subtitles Kiln can export | Left out with a warning, and the source is kept |
+| Only image subtitles that can't be read | Skipped: nothing is written and the source is left alone |
 | A plain MP4 that Bflix already plays, index first | Skipped as **Already fine** |
 
 **Size check.** For video that Bflix can already play, Kiln encodes three
@@ -84,10 +90,46 @@ large folders still load quickly. It shows as "Checking size", can be stopped,
 and deletes its samples. The queue shows the outcome, such as "Copied video:
 AV1 would save only 4%".
 
-When a track is left out, the source is kept even if **Delete the source
-video** is on. Choose an output folder: next to the source, Bflix would list the
+When a track is left out or subtitles were read with OCR, the source is kept
+even if **After processing** is set to remove sources. Choose an output folder:
+next to the source, Bflix would list the
 original and the export as two episodes. If the output would have the source's
 own name, it gets a `_converted` suffix instead.
+
+### Image subtitles and OCR
+
+DVD (VobSub) and Blu-ray (PGS) subtitles are pictures of text, which browsers
+can't show. With [seconv](https://github.com/SubtitleEdit/subtitleedit), Subtitle
+Edit's command-line converter, and [Tesseract](https://github.com/tesseract-ocr/tesseract)
+installed, the Bflix preset reads them as text:
+
+1. FFmpeg copies the image tracks out of the source, each into a file of its
+   own, so their cues keep the source's timeline.
+2. seconv reads each one with Tesseract, in the track's language (English when
+   the track has none), and writes WebVTT.
+3. The WebVTT files go into the DASH export like any other subtitle track.
+
+This shows as "Reading subtitles (OCR)" and can be stopped. OCR can misread
+text, so the source is always kept, and a track it can't read fails the job.
+A track whose language Tesseract has no data for is left out with a warning
+that names the language. The log says at start-up whether OCR is set up and
+which languages Tesseract has.
+
+To set it up on Windows:
+
+- Tesseract: `winget install UB-Mannheim.TesseractOCR`. It comes with English
+  only. For other languages, put their `.traineddata` files from
+  [tessdata](https://github.com/tesseract-ocr/tessdata) in its `tessdata`
+  folder (for example `jpn.traineddata`), then restart Kiln.
+- seconv: download `SeConv-Windows-x64.zip` from the
+  [Subtitle Edit releases](https://github.com/SubtitleEdit/subtitleedit/releases)
+  and unzip it into `C:\Program Files\SeConv`. The Subtitle Edit installer
+  doesn't include it.
+
+Kiln looks for seconv on `PATH` and in `SeConv` or `Subtitle Edit` folders under
+`Program Files`, `%LOCALAPPDATA%\Programs` and `C:\`, or in a folder chosen with
+**Tools → Locate seconv (OCR)…**. It looks for Tesseract on `PATH`, beside
+seconv and in `Tesseract-OCR` folders in the same places.
 
 ## Playing DASH output in a web page
 
@@ -122,8 +164,8 @@ is left alone.
 The manifest marks the source's default audio track as the main one and keeps
 track titles as labels, so players can show names like "English 5.1". Forced
 subtitles get the `forced-subtitle` role. Image
-subtitles (such as Blu-ray PGS) can't be converted to WebVTT and are left out
-with a warning.
+subtitles (such as Blu-ray PGS) can't be converted to WebVTT by FFmpeg and are
+left out with a warning; the Bflix preset can [read them with OCR](#image-subtitles-and-ocr).
 
 Upload the whole folder to a web server and point the player at the manifest.
 Opening it from disk (`file://`) doesn't work. With
@@ -166,6 +208,8 @@ you.
   `Program Files\ffmpeg\bin`. You can also point it at a folder with
   **Tools → Locate FFmpeg…**.
 - Optional: an NVIDIA GPU with a current driver, for NVENC.
+- Optional: seconv and Tesseract, for reading image subtitles with OCR. See
+  [Image subtitles and OCR](#image-subtitles-and-ocr).
 
 ## Running
 
@@ -177,13 +221,24 @@ python -m venv .venv
 
 Installing also creates a `kiln` launcher in `.venv\Scripts`.
 
-## About the size estimates
+## About the estimates
 
 Constant-quality encoding doesn't produce a predictable bitrate, so estimates
 are approximate. The model is bits-per-pixel for H.264, scaled by each codec's
 relative efficiency, the output resolution and frame rate, and the compression
 level. It is also capped at what the source stream would need in the target
 codec. After a file is processed, the **Output** column shows its real size.
+
+Time estimates (the **Est. time** column and the **Estimated time** total)
+divide the output's pixels by how many pixels per second the encoder handles,
+and treat copying as reading the source at disk speed. The Bflix size check
+and OCR are counted too. Until Kiln has timed an encoder at a speed setting on
+your computer, it uses a typical desktop figure, so the first estimate can be
+off by a few times (the column's tooltip says so). After each encode of at
+least a few seconds it records the real speed in its settings and uses that
+from then on. While the queue runs, the time left combines the current file's
+own progress with the remaining files' estimates, corrected by how long the
+finished files actually took compared with their estimates.
 
 ## Development
 
@@ -205,7 +260,8 @@ The Ruff hook is pinned in `.pre-commit-config.yaml`. Keep it on the same
 version as the Ruff in your virtual environment.
 
 `tests/jobs/test_job_integration.py` runs real FFmpeg jobs and is skipped when
-FFmpeg isn't installed.
+FFmpeg isn't installed. `tests/jobs/test_ocr_integration.py` also needs seconv
+and Tesseract with English, and is skipped without them.
 
 `tests/gui/` opens the real window without a display, using Qt's `offscreen`
 platform.
@@ -221,7 +277,7 @@ Everything outside `gui/` is Qt-free.
 | Path | What it holds |
 | --- | --- |
 | `settings.py` | User settings and their JSON file |
-| `formatting.py` | Human-readable sizes, durations and size changes |
+| `formatting.py` | Human-readable sizes, durations, frame rates and size changes |
 | `ffmpeg/executables.py` | Finding FFmpeg and listing its encoders |
 | `ffmpeg/probe.py` | Running ffprobe and parsing its output |
 | `ffmpeg/process.py` | FFmpeg process with progress parsing and cancellation |
@@ -234,14 +290,19 @@ Everything outside `gui/` is Qt-free.
 | `conversion/mp4_boxes.py` | Reading MP4 box headers: the `sidx` position and whether the index comes first |
 | `conversion/track_extraction.py` | Names and FFmpeg arguments for MKV track extraction |
 | `conversion/size_estimate.py` | Output-size estimates |
+| `conversion/time_estimate.py` | Processing-time estimates and the encode speeds they learn from |
 | `files/video_scanner.py` | Finding video files in a folder |
 | `files/output_paths.py` | Where outputs are written |
 | `files/output_replacement.py` | Swapping previous output files for new ones |
 | `jobs/job.py` | Runs one queued file: extract, convert, delete the source |
-| `jobs/bflix_job.py` | The Bflix steps before converting: decide, check the size, skip |
+| `jobs/bflix_job.py` | The Bflix steps before converting: decide, check the size, OCR, skip |
 | `jobs/size_check.py` | Encoding size check samples and comparing them with the source |
+| `jobs/subtitle_ocr.py` | The OCR step: copying image subtitle tracks out and reading each one |
+| `ocr/tools.py` | Finding seconv and Tesseract, and Tesseract's languages |
+| `ocr/recognition.py` | Running seconv on one track and tidying its WebVTT |
 | `jobs/queue_item.py` | State of one file in the queue |
 | `gui/main_window.py` | Main window that wires everything together |
 | `gui/queue/` | Queue table model, progress delegate and the controller that runs it |
+| `gui/file_manager.py` | Showing an output in Explorer |
 | `gui/widgets/` | Library, queue and settings panels, and the track dialog |
-| `gui/background_tasks.py` | Probing, encoder detection and jobs on worker threads |
+| `gui/background_tasks.py` | Probing, encoder and OCR tool detection, and jobs on worker threads |

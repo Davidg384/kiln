@@ -59,6 +59,8 @@ class AppSettings:
     output: OutputSettings = field(default_factory=OutputSettings)
     include_subfolders: bool = True
     ffmpeg_dir: str = ""
+    seconv_dir: str = ""
+    encode_speeds: dict[str, float] = field(default_factory=dict)
     last_directory: str = ""
 
 

@@ -1,6 +1,7 @@
 """Deciding how one file is converted, independent of how the FFmpeg command is spelled."""
 
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from kiln.conversion.codecs import (
     AUDIO_CODECS,
@@ -52,6 +53,7 @@ class AudioPlan:
 class SubtitlePlan:
     stream: StreamInfo
     codec: str
+    text_file: Path | None = None  # A WebVTT file made without FFmpeg, such as by OCR.
 
 
 @dataclass

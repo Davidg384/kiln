@@ -4,13 +4,16 @@ A file becomes a plain MP4 when it has at most one audio track and no subtitles,
 and a DASH export otherwise. Video that browsers play (8-bit 4:2:0 H.264, or
 8 or 10-bit 4:2:0 AV1) is copied unless encoding it to AV1 saves enough space,
 which a size check on short samples decides. Other video is always encoded to
-AV1. AAC audio is copied and other audio is encoded to AAC. Subtitles that
-can't become WebVTT are left out, and a file with only those is skipped.
+AV1. AAC audio is copied and other audio is encoded to AAC. Image subtitles
+are read as text with OCR when seconv and Tesseract with the track's language
+are installed. Subtitles that can't become WebVTT are left out, and a file with
+only those is skipped.
 """
 
 import dataclasses
 from dataclasses import dataclass
 from enum import Enum
+from pathlib import Path
 
 from kiln.conversion.codecs import AUDIO_CODECS, TEXT_SUBTITLE_CODECS, AudioCodec
 from kiln.conversion.plan import (
@@ -21,6 +24,7 @@ from kiln.conversion.plan import (
     plan_conversion,
 )
 from kiln.ffmpeg.probe import MediaInfo, StreamInfo
+from kiln.ocr.tools import OCR_SUBTITLE_CODECS, tesseract_language
 from kiln.settings import EncodeSettings
 
 PLAIN_MP4 = "mp4"
@@ -57,13 +61,19 @@ class BflixDecision:
     encode_reason: str = ""
     left_out: tuple[StreamInfo, ...] = ()
     skip_reason: str | None = None
+    ocr_subtitles: tuple[StreamInfo, ...] = ()
+    missing_ocr_languages: tuple[str, ...] = ()
 
     @property
     def left_out_warning(self) -> str | None:
         if not self.left_out:
             return None
         tracks = ", ".join(_describe_track(stream) for stream in self.left_out)
-        return f"Left out {len(self.left_out)} track(s) that Bflix can't play: {tracks}"
+        warning = f"Left out {len(self.left_out)} track(s) that Bflix can't play: {tracks}"
+        if self.missing_ocr_languages:
+            languages = ", ".join(self.missing_ocr_languages)
+            warning += f". Install Tesseract language data for {languages} to read them with OCR"
+        return warning
 
 
 @dataclass(frozen=True)
@@ -139,17 +149,51 @@ def text_subtitles(media_info: MediaInfo) -> list[StreamInfo]:
     ]
 
 
-def decide(media_info: MediaInfo, settings: EncodeSettings) -> BflixDecision:
+def _can_read_with_ocr(stream: StreamInfo, ocr_languages: frozenset[str] | None) -> bool:
+    return (
+        ocr_languages is not None
+        and stream.codec in OCR_SUBTITLE_CODECS
+        and tesseract_language(stream.language) in ocr_languages
+    )
+
+
+def decide(
+    media_info: MediaInfo,
+    settings: EncodeSettings,
+    ocr_languages: frozenset[str] | None = None,
+) -> BflixDecision:
+    """Decide for one file. ``ocr_languages`` are Tesseract's, or None when OCR isn't set up."""
     texts = text_subtitles(media_info)
-    unexportable_subtitles = [
+    image_subtitles = [
         stream for stream in media_info.subtitle_streams if stream.codec not in TEXT_SUBTITLE_CODECS
     ]
+    ocr_subtitles = [s for s in image_subtitles if _can_read_with_ocr(s, ocr_languages)]
+    unexportable_subtitles = [s for s in image_subtitles if s not in ocr_subtitles]
+    missing_ocr_languages = []
+    if ocr_languages is not None:
+        missing_ocr_languages = sorted(
+            {
+                tesseract_language(stream.language)
+                for stream in unexportable_subtitles
+                if stream.codec in OCR_SUBTITLE_CODECS
+            }
+        )
     video, encode_reason = _video_decision(media_info, settings)
-    has_several_audio_tracks = len(media_info.audio_streams) > 1
-    form = DASH_EXPORT if has_several_audio_tracks or texts else PLAIN_MP4
+    has_subtitles = bool(texts or ocr_subtitles)
+    form = DASH_EXPORT if len(media_info.audio_streams) > 1 or has_subtitles else PLAIN_MP4
     left_out = (*_extra_video_streams(media_info), *unexportable_subtitles)
-    skip_reason = ONLY_UNEXPORTABLE_SUBTITLES if unexportable_subtitles and not texts else None
-    return BflixDecision(form, video, encode_reason, left_out, skip_reason)
+    skip_reason = (
+        ONLY_UNEXPORTABLE_SUBTITLES if unexportable_subtitles and not has_subtitles else None
+    )
+    return BflixDecision(
+        form,
+        video,
+        encode_reason,
+        left_out,
+        skip_reason,
+        tuple(ocr_subtitles),
+        tuple(missing_ocr_languages),
+    )
 
 
 def sample_windows(duration: float) -> list[SampleWindow]:
@@ -176,8 +220,13 @@ def plan_bflix_conversion(
     encodes_video: bool,
     gpu_encoders: frozenset[str] = frozenset(),
     available_encoders: frozenset[str] | None = None,
+    ocr_files: dict[int, Path] | None = None,
 ) -> ConversionPlan:
-    """The conversion that the decision and the size check's verdict add up to."""
+    """The conversion that the decision and the size check's verdict add up to.
+
+    ``ocr_files`` holds the WebVTT files read from image subtitles, by stream index. Without
+    it, the image subtitles that OCR will read are planned without a file yet.
+    """
     video_settings = dataclasses.replace(
         settings,
         container=decision.form,
@@ -191,6 +240,10 @@ def plan_bflix_conversion(
     plan = plan_conversion(media_info, video_settings, gpu_encoders, available_encoders)
     audio = [_audio_plan(stream, settings) for stream in media_info.audio_streams]
     subtitles = [SubtitlePlan(stream, "webvtt") for stream in text_subtitles(media_info)]
+    for stream in decision.ocr_subtitles:
+        text_file = (ocr_files or {}).get(stream.index)
+        subtitles.append(SubtitlePlan(stream, "webvtt", text_file))
+    subtitles.sort(key=lambda subtitle: subtitle.stream.index)
     warnings = list(plan.warnings)
     if decision.left_out_warning:
         warnings.append(decision.left_out_warning)

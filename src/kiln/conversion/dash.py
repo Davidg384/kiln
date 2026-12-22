@@ -47,11 +47,15 @@ _MANIFEST_NAMESPACES = {
 
 @dataclass(frozen=True)
 class SubtitleFile:
-    """One subtitle file written beside the manifest, and how FFmpeg makes it."""
+    """One subtitle file written beside the manifest, and how FFmpeg makes it.
+
+    A file with a ``text_file`` is copied from there instead of written by FFmpeg.
+    """
 
     stream_index: int
     codec: str
     name: str
+    text_file: Path | None = None
 
 
 def keyframe_interval(fps: float) -> int:
@@ -88,7 +92,9 @@ def subtitle_files(plan: ConversionPlan) -> list[SubtitleFile]:
     files = []
     for subtitle in plan.subtitles:
         index = subtitle.stream.index
-        files.append(SubtitleFile(index, "webvtt", subtitle_file_name(subtitle)))
+        files.append(
+            SubtitleFile(index, "webvtt", subtitle_file_name(subtitle), subtitle.text_file)
+        )
         if subtitle.stream.codec in _STYLED_SUBTITLE_CODECS:
             files.append(SubtitleFile(index, "copy", f"{_subtitle_base_name(subtitle)}.ass"))
     return files

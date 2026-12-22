@@ -7,9 +7,9 @@ from pathlib import Path
 import pytest
 
 from kiln.ffmpeg.executables import FFmpegTools
-from kiln.ffmpeg.process import FFmpegRunResult
+from kiln.ffmpeg.process import FFmpegProgress, FFmpegRunResult
 from kiln.jobs import job
-from kiln.jobs.job import JobContext, JobRequest, JobResult, run_job
+from kiln.jobs.job import JobContext, JobRequest, JobResult, estimate_job, run_job
 from kiln.settings import EncodeSettings, OutputSettings
 from tests.media_factories import audio_stream, make_media_info, subtitle_stream, video_stream
 
@@ -132,3 +132,55 @@ def test_finished_export_replaces_the_earlier_one_and_deletes_the_source(
         export_folder / "manifest.mpd",
         export_folder / "subtitle-2.eng.vtt",
     ]
+
+
+def _plain_request(source: Path, **settings: object) -> JobRequest:
+    values: dict[str, object] = {"container": "mkv", "use_gpu": False, **settings}
+    return JobRequest(
+        media_info=make_media_info(video_stream(0), audio_stream(1), path=str(source)),
+        encode_settings=EncodeSettings(**values),  # type: ignore[arg-type]
+        output_settings=OutputSettings(),
+    )
+
+
+def test_progress_shows_fps_and_the_encode_is_timed(
+    monkeypatch: pytest.MonkeyPatch, source: Path
+) -> None:
+    def encode(args: list[str], on_progress, *_: object) -> FFmpegRunResult:
+        on_progress(FFmpegProgress(seconds=30.0, speed=3.6, fps=86.4))
+        Path(args[-1]).write_bytes(b"encoded")
+        return FFmpegRunResult(returncode=0, cancelled=False, error_output="")
+
+    monkeypatch.setattr(job, "run_ffmpeg", encode)
+    messages: list[str] = []
+    result = run_job(
+        _plain_request(source, video_codec="h264"),
+        JobContext(FFmpegTools("ffmpeg", "ffprobe")),
+        lambda _fraction, message: messages.append(message),
+        threading.Event(),
+    )
+
+    assert result.succeeded, result.error
+    assert "Encoding · 86 fps · 3.60×" in messages
+    measurement = result.encode_measurement
+    assert measurement is not None and measurement.video.encoder is not None
+    assert measurement.video.encoder.name == "libx264" and measurement.pixels > 0
+
+
+def test_estimate_includes_a_time_that_is_rough_until_the_encoder_is_measured(
+    source: Path,
+) -> None:
+    context = JobContext(FFmpegTools("ffmpeg", "ffprobe"))
+    request = _plain_request(source, video_codec="h264")
+    rough = estimate_job(request, context)
+    assert rough.seconds and not rough.seconds_measured
+
+    plan = request.plan_conversion(context)
+    assert plan.video is not None
+    context.encode_speeds.record(plan.video, pixels=rough.seconds * 1e9, seconds=rough.seconds)
+    measured = estimate_job(request, context)
+    assert measured.seconds_measured and measured.seconds != rough.seconds
+
+    copying = estimate_job(_plain_request(source, video_codec="copy"), context)
+    assert copying.seconds is not None and copying.seconds < rough.seconds / 10
+    assert copying.seconds_measured
