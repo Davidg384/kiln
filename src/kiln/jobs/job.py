@@ -48,9 +48,15 @@ from kiln.files.output_paths import (
     tracks_directory,
 )
 from kiln.files.output_replacement import replace_output_files
-from kiln.jobs.bflix_job import BflixChoice, choose_bflix_conversion, output_size_warning
+from kiln.jobs.bflix_job import PreparedConversion, choose_bflix_conversion, output_size_warning
 from kiln.jobs.size_check import SizeCheckError, sampled_seconds
-from kiln.jobs.subtitle_ocr import SubtitleOcrError
+from kiln.jobs.subtitle_ocr import (
+    OCR_PROGRESS_WEIGHT,
+    OCR_REASON,
+    READING_SUBTITLES_LABEL,
+    SubtitleOcrError,
+    read_image_subtitles_into_new_folder,
+)
 from kiln.ocr.tools import OcrTools
 from kiln.settings import EncodeSettings, OutputSettings
 
@@ -109,7 +115,9 @@ class JobRequest:
             stream for stream in self.media_info.streams if stream.index in self.selected_tracks
         ]
 
-    def plan_conversion(self, context: JobContext) -> ConversionPlan:
+    def plan_conversion(
+        self, context: JobContext, ocr_files: dict[int, Path] | None = None
+    ) -> ConversionPlan:
         """The conversion to run. For Bflix, the one before the size check decides."""
         if self.encode_settings.bflix:
             decision = decide(self.media_info, self.encode_settings, context.ocr_languages)
@@ -126,6 +134,8 @@ class JobRequest:
             self.encode_settings,
             context.gpu_encoders,
             context.available_encoders,
+            context.ocr_languages,
+            ocr_files,
         )
 
 
@@ -177,11 +187,11 @@ class _FFmpegStep:
     encoded_video: VideoPlan | None = None
 
 
-def _bflix_extra_seconds(request: JobRequest, context: JobContext) -> float:
-    """Time for the size check and OCR, which run before a Bflix conversion."""
+def _size_check_seconds(request: JobRequest, context: JobContext) -> float:
+    """Time for the size check that runs before a Bflix conversion."""
     media_info = request.media_info
     decision = decide(media_info, request.encode_settings, context.ocr_languages)
-    seconds = len(decision.ocr_subtitles) * media_info.duration / _OCR_SPEED
+    seconds = 0.0
     if decision.video is VideoAction.CHECK_SIZE and media_info.duration:
         encoding_plan = plan_bflix_conversion(
             media_info,
@@ -216,9 +226,10 @@ def estimate_job(request: JobRequest, context: JobContext) -> JobEstimate:
         try:
             plan = request.plan_conversion(context)
             if request.uses_bflix:
-                total_seconds += _bflix_extra_seconds(request, context)
+                total_seconds += _size_check_seconds(request, context)
         except PlanError as exc:
             return JobEstimate(None, str(exc))
+        total_seconds += len(plan.subtitles_read_with_ocr) * media_info.duration / _OCR_SPEED
         total_size += estimate_conversion_size(media_info, plan)
         total_seconds += estimate_conversion_seconds(
             plan, media_info.duration, media_info.file_size, context.encode_speeds
@@ -398,7 +409,7 @@ def _choose_bflix_conversion(
     on_progress: ProgressCallback,
     cancel_event: threading.Event,
     result: JobResult,
-) -> BflixChoice | None:
+) -> PreparedConversion | None:
     """Run the Bflix decision and size check; None when the job ends there."""
     try:
         choice = choose_bflix_conversion(
@@ -422,6 +433,47 @@ def _choose_bflix_conversion(
     return choice
 
 
+def _read_subtitles_before_conversion(
+    request: JobRequest,
+    context: JobContext,
+    on_progress: ProgressCallback,
+    cancel_event: threading.Event,
+    result: JobResult,
+) -> PreparedConversion | None:
+    """Read the image subtitles a conversion turns into text; None when the job ends there."""
+    try:
+        plan = request.plan_conversion(context)
+    except PlanError as exc:
+        result.error = str(exc)
+        return None
+    streams = plan.subtitles_read_with_ocr
+    if not streams or context.ocr_tools is None:
+        return PreparedConversion()
+    on_progress(0.0, READING_SUBTITLES_LABEL)
+    try:
+        read = read_image_subtitles_into_new_folder(
+            context.tools,
+            context.ocr_tools,
+            request.media_info,
+            streams,
+            lambda fraction: on_progress(fraction * OCR_PROGRESS_WEIGHT, READING_SUBTITLES_LABEL),
+            cancel_event,
+        )
+    except SubtitleOcrError as exc:
+        result.error = str(exc)
+        return None
+    if read is None:
+        result.cancelled = True
+        return None
+    ocr_folder, ocr_files = read
+    return PreparedConversion(
+        request.plan_conversion(context, ocr_files),
+        keep_source_reason=OCR_REASON,
+        progress_used=OCR_PROGRESS_WEIGHT,
+        ocr_folder=ocr_folder,
+    )
+
+
 def run_job(
     request: JobRequest,
     context: JobContext,
@@ -429,17 +481,21 @@ def run_job(
     cancel_event: threading.Event,
 ) -> JobResult:
     result = JobResult()
-    bflix_choice = BflixChoice()
     if request.uses_bflix:
-        choice = _choose_bflix_conversion(request, context, on_progress, cancel_event, result)
-        if choice is None:
-            return result
-        bflix_choice = choice
+        prepared = _choose_bflix_conversion(request, context, on_progress, cancel_event, result)
+    elif request.converts:
+        prepared = _read_subtitles_before_conversion(
+            request, context, on_progress, cancel_event, result
+        )
+    else:
+        prepared = PreparedConversion()
+    if prepared is None:
+        return result
     try:
-        _run_steps(request, context, on_progress, cancel_event, bflix_choice, result)
+        _run_steps(request, context, on_progress, cancel_event, prepared, result)
     finally:
-        if bflix_choice.ocr_folder is not None:
-            shutil.rmtree(bflix_choice.ocr_folder, ignore_errors=True)
+        if prepared.ocr_folder is not None:
+            shutil.rmtree(prepared.ocr_folder, ignore_errors=True)
     return result
 
 
@@ -448,7 +504,7 @@ def _run_steps(
     context: JobContext,
     on_progress: ProgressCallback,
     cancel_event: threading.Event,
-    bflix_choice: BflixChoice,
+    prepared: PreparedConversion,
     result: JobResult,
 ) -> None:
     try:
@@ -456,8 +512,8 @@ def _run_steps(
             request,
             context,
             result.warnings,
-            bflix_choice.plan,
-            1.0 - bflix_choice.progress_used,
+            prepared.plan,
+            1.0 - prepared.progress_used,
         )
     except PlanError as exc:
         result.error = str(exc)
@@ -467,7 +523,7 @@ def _run_steps(
         return
 
     duration = request.media_info.duration
-    completed_weight = bflix_choice.progress_used
+    completed_weight = prepared.progress_used
     for step in steps:
         for path in step.output_paths:
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -516,16 +572,16 @@ def _run_steps(
         result.output_size += _size_on_disk(step)
         completed_weight += step.progress_weight
 
-    if bflix_choice.checks_output_size and bflix_choice.plan is not None:
+    if prepared.checks_output_size and prepared.plan is not None:
         conversion_outputs = steps[-1].output_paths
         warning = output_size_warning(
-            context.tools, request.media_info, bflix_choice.plan, conversion_outputs
+            context.tools, request.media_info, prepared.plan, conversion_outputs
         )
         if warning:
             result.warnings.append(warning)
     on_progress(1.0, "Done")
-    if request.output_settings.delete_source and bflix_choice.keep_source_reason:
-        result.source_kept_reason = bflix_choice.keep_source_reason
+    if request.output_settings.delete_source and prepared.keep_source_reason:
+        result.source_kept_reason = prepared.keep_source_reason
         result.warnings.append(f"The source file was kept because {result.source_kept_reason}")
     elif request.output_settings.delete_source:
         try:

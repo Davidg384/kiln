@@ -12,7 +12,7 @@ from kiln.conversion.bflix import SizeCheck
 from kiln.ffmpeg.executables import FFmpegTools
 from kiln.ffmpeg.probe import MediaInfo, StreamInfo
 from kiln.ffmpeg.process import FFmpegRunResult
-from kiln.jobs import bflix_job, job
+from kiln.jobs import bflix_job, job, subtitle_ocr
 from kiln.jobs.job import JobContext, JobRequest, JobResult, run_job
 from kiln.jobs.subtitle_ocr import SubtitleOcrError
 from kiln.ocr.tools import OcrTools
@@ -230,7 +230,7 @@ class FakeOcr:
         self.folder: Path | None = None
         self.streams: list[int] = []
         self._outcome = outcome
-        monkeypatch.setattr(bflix_job, "read_image_subtitles", self._read)
+        monkeypatch.setattr(subtitle_ocr, "read_image_subtitles", self._read)
 
     def _read(
         self,

@@ -15,6 +15,7 @@ from kiln.conversion.codecs import (
     VideoCodec,
 )
 from kiln.ffmpeg.probe import MediaInfo, StreamInfo
+from kiln.ocr.tools import OCR_SUBTITLE_CODECS, can_read_with_ocr, missing_ocr_languages
 from kiln.settings import EncodeSettings
 
 _FRAME_RATE_TOLERANCE = 0.01
@@ -67,6 +68,17 @@ class ConversionPlan:
     @property
     def uses_gpu(self) -> bool:
         return bool(self.video and self.video.encoder and self.video.encoder.is_gpu)
+
+    @property
+    def subtitles_read_with_ocr(self) -> list[StreamInfo]:
+        """The image subtitle tracks that become text, which OCR reads before the conversion."""
+        if self.container.keeps_image_subtitles:
+            return []
+        return [
+            subtitle.stream
+            for subtitle in self.subtitles
+            if subtitle.stream.codec not in TEXT_SUBTITLE_CODECS
+        ]
 
 
 def resolve_encoder(
@@ -237,32 +249,50 @@ def _plan_audio(
     return plans
 
 
+def _left_out_subtitles_warning(
+    left_out: list[StreamInfo], container: Container, ocr_languages: frozenset[str] | None
+) -> str:
+    warning = (
+        f"{len(left_out)} image-based subtitle track(s) cannot be stored in "
+        f"{container.label} and were left out."
+    )
+    if languages := missing_ocr_languages(left_out, ocr_languages):
+        warning += f" Install Tesseract language data for {', '.join(languages)} to read them."
+    elif ocr_languages is None and any(s.codec in OCR_SUBTITLE_CODECS for s in left_out):
+        warning += " Install seconv and Tesseract to read them as text with OCR."
+    return warning
+
+
 def _plan_subtitles(
-    media_info: MediaInfo, settings: EncodeSettings, container: Container, warnings: list[str]
+    media_info: MediaInfo,
+    settings: EncodeSettings,
+    container: Container,
+    warnings: list[str],
+    ocr_languages: frozenset[str] | None,
+    ocr_files: dict[int, Path],
 ) -> list[SubtitlePlan]:
     streams = media_info.subtitle_streams
     if not settings.keep_subtitles or not streams:
         return []
-    if container.text_subtitle_codec is None:
+    target_codec = container.text_subtitle_codec
+    if target_codec is None:
         warnings.append(f"{container.label} cannot hold subtitles; they were left out.")
         return []
     plans = []
-    skipped_image_subtitles = 0
+    left_out = []
     for stream in streams:
         if container.keeps_image_subtitles:
             plans.append(SubtitlePlan(stream, "srt" if stream.codec == "mov_text" else "copy"))
         elif stream.codec in TEXT_SUBTITLE_CODECS:
-            target_codec = container.text_subtitle_codec
             plans.append(
                 SubtitlePlan(stream, "copy" if stream.codec == target_codec else target_codec)
             )
+        elif can_read_with_ocr(stream, ocr_languages):
+            plans.append(SubtitlePlan(stream, target_codec, ocr_files.get(stream.index)))
         else:
-            skipped_image_subtitles += 1
-    if skipped_image_subtitles:
-        warnings.append(
-            f"{skipped_image_subtitles} image-based subtitle track(s) cannot be stored in "
-            f"{container.label} and were left out."
-        )
+            left_out.append(stream)
+    if left_out:
+        warnings.append(_left_out_subtitles_warning(left_out, container, ocr_languages))
     return plans
 
 
@@ -271,13 +301,21 @@ def plan_conversion(
     settings: EncodeSettings,
     gpu_encoders: frozenset[str] = frozenset(),
     available_encoders: frozenset[str] | None = None,
+    ocr_languages: frozenset[str] | None = None,
+    ocr_files: dict[int, Path] | None = None,
 ) -> ConversionPlan:
-    """Work out streams, encoders and filters; ``available_encoders`` limits CPU encoders."""
+    """Work out streams, encoders and filters; ``available_encoders`` limits CPU encoders.
+
+    Image subtitles that a container can't hold become text when ``ocr_languages``, Tesseract's,
+    include theirs. ``ocr_files`` holds the WebVTT files OCR read them into, by stream index.
+    """
     container = CONTAINERS[settings.container]
     warnings: list[str] = []
     video = _plan_video(media_info, settings, container, gpu_encoders, available_encoders, warnings)
     audio = _plan_audio(media_info, settings, container, warnings)
-    subtitles = _plan_subtitles(media_info, settings, container, warnings)
+    subtitles = _plan_subtitles(
+        media_info, settings, container, warnings, ocr_languages, ocr_files or {}
+    )
     if video is None and not audio:
         raise PlanError("Nothing to convert: the file has no usable video or audio streams")
     return ConversionPlan(container, video, audio, subtitles, warnings)

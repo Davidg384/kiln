@@ -1,5 +1,6 @@
 @echo off
-rem Sets up Kiln: creates its Python environment in .venv and offers a desktop shortcut.
+rem Sets up Kiln: creates its Python environment in .venv, installs the programs it uses
+rem when they are missing, and offers a desktop shortcut.
 setlocal
 set "KILN_DIR=%~dp0"
 set "KILN_DIR=%KILN_DIR:~0,-1%"
@@ -8,12 +9,13 @@ set "KILN_LAUNCHER=%KILN_DIR%\.venv\Scripts\kiln.exe"
 
 if not exist "%KILN_LAUNCHER%" goto set_up
 echo Kiln's Python environment is already set up in "%KILN_DIR%\.venv".
-goto shortcut
+goto tools
 
 :set_up
 
 if exist "%VENV_PYTHON%" goto install_packages
 call :find_python
+if not defined PYTHON call :offer_python
 if not defined PYTHON (
     echo.
     echo ERROR: Python 3.11 or newer is required, but it was not found.
@@ -38,6 +40,9 @@ if errorlevel 1 (
     goto fail
 )
 echo Kiln is installed.
+
+:tools
+"%VENV_PYTHON%" "%KILN_DIR%\packaging\install_tools.py"
 
 :shortcut
 echo.
@@ -74,4 +79,17 @@ for %%C in ("py -3" "python" "python3") do (
         %%~C -c "import sys; sys.exit(sys.version_info < (3, 11))" >nul 2>&1 && set "PYTHON=%%~C"
     )
 )
+exit /b 0
+
+:offer_python
+where winget >nul 2>&1 || exit /b 0
+echo.
+echo Python 3.11 or newer was not found.
+choice /c YN /m "Install Python 3.13 with winget"
+if errorlevel 2 exit /b 0
+call winget install --exact --id Python.Python.3.13 --accept-source-agreements --accept-package-agreements
+rem This window's PATH doesn't show the new Python yet, so look where winget puts it.
+call :find_python
+if not defined PYTHON if exist "%LOCALAPPDATA%\Programs\Python\Python313\python.exe" set PYTHON="%LOCALAPPDATA%\Programs\Python\Python313\python.exe"
+if not defined PYTHON if exist "%ProgramFiles%\Python313\python.exe" set PYTHON="%ProgramFiles%\Python313\python.exe"
 exit /b 0

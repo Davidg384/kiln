@@ -31,7 +31,7 @@ Hello from the subtitles
 00:00:04,000 --> 00:00:06,000
 The quick brown fox jumps
 """
-CUE_TIMES = re.compile(r"^(\d\d:\d\d:\d\d\.\d{3}) --> (\d\d:\d\d:\d\d\.\d{3})", re.MULTILINE)
+CUE_STARTS = re.compile(r"^(?:(\d\d):)?(\d\d):(\d\d\.\d{3}) -->", re.MULTILINE)
 
 
 @pytest.fixture(scope="module")
@@ -76,10 +76,16 @@ def _film_with_image_subtitles(tools: FFmpegTools, ocr_tools: OcrTools, folder: 
     return film
 
 
-def _run_bflix(tools: FFmpegTools, ocr_tools: OcrTools, source: Path, output: Path) -> JobResult:
+def _run(
+    tools: FFmpegTools,
+    ocr_tools: OcrTools,
+    source: Path,
+    output: Path,
+    encode_settings: EncodeSettings,
+) -> JobResult:
     request = JobRequest(
         media_info=probe_media_file(tools.ffprobe_path, source),
-        encode_settings=EncodeSettings(bflix=True, use_gpu=False),
+        encode_settings=encode_settings,
         output_settings=OutputSettings(
             output_dir=str(output), delete_source=True, use_recycle_bin=False
         ),
@@ -87,6 +93,37 @@ def _run_bflix(tools: FFmpegTools, ocr_tools: OcrTools, source: Path, output: Pa
     )
     context = JobContext(tools, frozenset(), list_compiled_encoders(tools.ffmpeg_path), ocr_tools)
     return run_job(request, context, lambda *_: None, threading.Event())
+
+
+def _assert_read_text(text: str) -> None:
+    assert text.startswith("WEBVTT\n") and text.endswith("\n")
+    assert "hello from the subtitles" in text.lower()
+    assert "quick brown fox" in text.lower()
+    starts = [
+        int(hours or 0) * 3600 + int(minutes) * 60 + float(seconds)
+        for hours, minutes, seconds in CUE_STARTS.findall(text)
+    ]
+    assert starts == pytest.approx([1.0, 4.0], abs=0.1)
+
+
+def _assert_export_has_read_subtitles(export: Path) -> None:
+    manifest = (export / "manifest.mpd").read_text(encoding="utf-8")
+    for stream_index in (2, 3):
+        name = f"subtitle-{stream_index}.eng.vtt"
+        assert f"<BaseURL>{name}</BaseURL>" in manifest
+        _assert_read_text((export / name).read_text(encoding="utf-8"))
+
+
+def _subtitle_as_webvtt(tools: FFmpegTools, path: Path, subtitle_number: int) -> str:
+    return subprocess.run(
+        [
+            *(tools.ffmpeg_path, "-hide_banner", "-loglevel", "error", "-i", str(path)),
+            *("-map", f"0:s:{subtitle_number}", "-c:s", "webvtt", "-f", "webvtt", "-"),
+        ],
+        check=True,
+        capture_output=True,
+        encoding="utf-8",
+    ).stdout.replace("\r\n", "\n")
 
 
 def _ocr_folders() -> set[Path]:
@@ -101,20 +138,48 @@ def test_pgs_and_vobsub_tracks_become_webvtt_on_the_films_timeline(
     film = _film_with_image_subtitles(tools, ocr_tools, source_folder)
     ocr_folders_before = _ocr_folders()
 
-    result = _run_bflix(tools, ocr_tools, film, tmp_path / "out")
+    result = _run(
+        tools, ocr_tools, film, tmp_path / "out", EncodeSettings(bflix=True, use_gpu=False)
+    )
 
     assert result.succeeded, result.error
-    export = tmp_path / "out" / "film"
-    manifest = (export / "manifest.mpd").read_text(encoding="utf-8")
-    for stream_index in (2, 3):
-        name = f"subtitle-{stream_index}.eng.vtt"
-        assert f"<BaseURL>{name}</BaseURL>" in manifest
-        text = (export / name).read_text(encoding="utf-8")
-        assert text.startswith("WEBVTT\n") and text.endswith("\n")
-        assert "hello from the subtitles" in text.lower()
-        assert "quick brown fox" in text.lower()
-        starts = [start for start, _end in CUE_TIMES.findall(text)]
-        assert [start[:-2] for start in starts] == ["00:00:01.0", "00:00:04.0"]
+    _assert_export_has_read_subtitles(tmp_path / "out" / "film")
     assert film.exists() and not result.source_deleted
+    assert result.source_kept_reason == "subtitles were read with OCR, which can misread text"
+    assert _ocr_folders() == ocr_folders_before
+
+
+PLAIN_SETTINGS = {"video_codec": "copy", "audio_codec": "copy", "use_gpu": False}
+
+
+def test_a_plain_dash_export_reads_image_subtitles_instead_of_leaving_them_out(
+    tools: FFmpegTools, ocr_tools: OcrTools, tmp_path: Path
+) -> None:
+    film = _film_with_image_subtitles(tools, ocr_tools, tmp_path)
+    settings = EncodeSettings(container="dash", **PLAIN_SETTINGS)
+
+    result = _run(tools, ocr_tools, film, tmp_path / "out", settings)
+
+    assert result.succeeded, result.error
+    assert not any("image-based" in warning for warning in result.warnings), result.warnings
+    _assert_export_has_read_subtitles(tmp_path / "out" / "film_converted")
+    assert film.exists() and not result.source_deleted
+
+
+def test_an_mp4_holds_image_subtitles_as_text_with_their_language(
+    tools: FFmpegTools, ocr_tools: OcrTools, tmp_path: Path
+) -> None:
+    film = _film_with_image_subtitles(tools, ocr_tools, tmp_path)
+    settings = EncodeSettings(container="mp4", **PLAIN_SETTINGS)
+    ocr_folders_before = _ocr_folders()
+
+    result = _run(tools, ocr_tools, film, tmp_path / "out", settings)
+
+    assert result.succeeded, result.error
+    (output,) = result.output_paths
+    subtitles = [stream for stream in probe_media_file(tools.ffprobe_path, output).subtitle_streams]
+    assert [(s.codec, s.language) for s in subtitles] == [("mov_text", "eng")] * 2
+    for subtitle_number in range(2):
+        _assert_read_text(_subtitle_as_webvtt(tools, output, subtitle_number))
     assert result.source_kept_reason == "subtitles were read with OCR, which can misread text"
     assert _ocr_folders() == ocr_folders_before

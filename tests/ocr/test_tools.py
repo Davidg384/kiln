@@ -10,7 +10,9 @@ from kiln.ocr.tools import (
     OcrTools,
     installed_languages,
     locate_ocr_tools,
+    tessdata_directory,
     tesseract_language,
+    user_seconv_directory,
 )
 
 
@@ -32,6 +34,7 @@ def test_installed_languages_leave_out_the_heading_and_script_detection(
         lambda args: subprocess.CompletedProcess(args, 0, stdout=output, stderr=""),
     )
     assert installed_languages("tesseract") == frozenset({"eng", "jpn"})
+    assert tessdata_directory("tesseract") == Path("C:\\tessdata")
 
 
 def test_installed_languages_are_none_when_tesseract_fails(
@@ -49,6 +52,7 @@ def no_installed_programs(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Pa
     """Program folders in tmp_path, nothing on PATH, and Tesseract knowing English."""
     monkeypatch.setattr(tools.shutil, "which", lambda _name: None)
     monkeypatch.setattr(tools, "installed_languages", lambda _path: frozenset({"eng"}))
+    monkeypatch.setattr(tools, "user_seconv_directory", lambda: tmp_path / "user" / "SeConv")
     monkeypatch.setenv("PROGRAMFILES", str(tmp_path / "Program Files"))
     for name in ("PROGRAMFILES(X86)", "LOCALAPPDATA"):
         monkeypatch.delenv(name, raising=False)
@@ -80,6 +84,22 @@ def test_a_chosen_folder_comes_first_and_tesseract_may_sit_beside_seconv(
     found = locate_ocr_tools(str(chosen))
     assert found is not None
     assert (found.seconv_path, found.tesseract_path) == (str(seconv), str(tesseract))
+
+
+def test_finds_seconv_where_the_installer_puts_it(no_installed_programs: Path) -> None:
+    seconv = _program(no_installed_programs / "user" / "SeConv" / SECONV_NAME)
+    tesseract = _program(no_installed_programs / "Program Files" / "Tesseract-OCR" / TESSERACT_NAME)
+
+    assert locate_ocr_tools() == OcrTools(str(seconv), str(tesseract), frozenset({"eng"}))
+
+
+def test_the_installers_seconv_folder_needs_no_administrator(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    assert user_seconv_directory() == tmp_path / "Programs" / "SeConv"
+    monkeypatch.delenv("LOCALAPPDATA")
+    assert user_seconv_directory() == Path.home() / ".local" / "share" / "kiln" / "SeConv"
 
 
 def test_ocr_needs_both_programs(no_installed_programs: Path) -> None:

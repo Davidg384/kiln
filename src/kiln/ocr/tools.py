@@ -1,6 +1,7 @@
 """Finding Subtitle Edit's seconv and Tesseract, which read image subtitles as text."""
 
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -9,6 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from kiln.ffmpeg.executables import run_hidden_command
+from kiln.ffmpeg.probe import StreamInfo
 
 _EXECUTABLE_SUFFIX = ".exe" if sys.platform == "win32" else ""
 SECONV_NAME = f"seconv{_EXECUTABLE_SUFFIX}"
@@ -60,6 +62,31 @@ def tesseract_language(language: str) -> str:
     return _TESSERACT_LANGUAGES.get(language, language)
 
 
+def can_read_with_ocr(stream: StreamInfo, ocr_languages: frozenset[str] | None) -> bool:
+    """Whether OCR can read ``stream``; ``ocr_languages`` is None when OCR isn't set up."""
+    return (
+        ocr_languages is not None
+        and stream.codec in OCR_SUBTITLE_CODECS
+        and tesseract_language(stream.language) in ocr_languages
+    )
+
+
+def missing_ocr_languages(
+    streams: list[StreamInfo], ocr_languages: frozenset[str] | None
+) -> list[str]:
+    """The Tesseract languages that would let OCR read the image subtitles it can't yet."""
+    if ocr_languages is None:
+        return []
+    return sorted(
+        {
+            tesseract_language(stream.language)
+            for stream in streams
+            if stream.codec in OCR_SUBTITLE_CODECS
+        }
+        - ocr_languages
+    )
+
+
 def _install_directories(*folder_names: str) -> Iterator[Path]:
     roots = (
         os.environ.get("PROGRAMFILES"),
@@ -75,6 +102,13 @@ def _install_directories(*folder_names: str) -> Iterator[Path]:
                 yield Path(root) / folder_name
 
 
+def user_seconv_directory() -> Path:
+    """Where Kiln's installer puts seconv, which needs no administrator rights."""
+    if local_app_data := os.environ.get("LOCALAPPDATA"):
+        return Path(local_app_data) / "Programs" / "SeConv"
+    return Path.home() / ".local" / "share" / "kiln" / "SeConv"
+
+
 def _find_program(name: str, custom_directory: str, *folder_names: str) -> str | None:
     if custom_directory and (Path(custom_directory) / name).is_file():
         return str(Path(custom_directory) / name)
@@ -86,27 +120,50 @@ def _find_program(name: str, custom_directory: str, *folder_names: str) -> str |
     return None
 
 
-def installed_languages(tesseract_path: str) -> frozenset[str]:
+def _list_languages(tesseract_path: str) -> list[str]:
+    """Tesseract's language listing: a heading naming its data folder, then one per line."""
     try:
         result = run_hidden_command([tesseract_path, "--list-langs"])
     except (OSError, subprocess.SubprocessError):
-        return frozenset()
+        return []
     if result.returncode != 0:
-        return frozenset()
-    # The first line is a heading such as 'List of available languages in "…" (3):'.
-    lines = [line.strip() for line in result.stdout.splitlines()[1:]]
-    return frozenset(line for line in lines if line and line != "osd")
+        return []
+    return [line.strip() for line in result.stdout.splitlines() if line.strip()]
+
+
+def installed_languages(tesseract_path: str) -> frozenset[str]:
+    return frozenset(line for line in _list_languages(tesseract_path)[1:] if line != "osd")
+
+
+def tessdata_directory(tesseract_path: str) -> Path | None:
+    """The folder Tesseract reads language data from, named in its listing's heading:
+    'List of available languages in "/usr/share/tessdata/" (2):'.
+    """
+    lines = _list_languages(tesseract_path)
+    if lines and (match := re.search(r'"(.+)"', lines[0])):
+        return Path(match[1])
+    return None
+
+
+def find_seconv(custom_directory: str = "") -> str | None:
+    """seconv in ``custom_directory``, on PATH, in the usual folders or where Kiln installs it."""
+    return _find_program(SECONV_NAME, custom_directory, "SeConv", "Subtitle Edit") or _find_program(
+        SECONV_NAME, str(user_seconv_directory())
+    )
+
+
+def find_tesseract(seconv_path: str | None = None) -> str | None:
+    """Tesseract beside seconv, on PATH or in the usual folders."""
+    beside_seconv = str(Path(seconv_path).parent) if seconv_path else ""
+    return _find_program(TESSERACT_NAME, beside_seconv, "Tesseract-OCR")
 
 
 def locate_ocr_tools(custom_directory: str = "") -> OcrTools | None:
-    """Find seconv in ``custom_directory``, on PATH or in the usual folders, and Tesseract.
-
-    Tesseract is looked for beside seconv too. Returns None unless both are found.
-    """
-    seconv_path = _find_program(SECONV_NAME, custom_directory, "SeConv", "Subtitle Edit")
+    """Find seconv and Tesseract; None unless both are found."""
+    seconv_path = find_seconv(custom_directory)
     if seconv_path is None:
         return None
-    tesseract_path = _find_program(TESSERACT_NAME, str(Path(seconv_path).parent), "Tesseract-OCR")
+    tesseract_path = find_tesseract(seconv_path)
     if tesseract_path is None:
         return None
     return OcrTools(seconv_path, tesseract_path, installed_languages(tesseract_path))

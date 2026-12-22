@@ -72,6 +72,33 @@ def _stream_map_args(streams: list[StreamInfo]) -> list[str]:
     return [*args, "-map_metadata", "0", "-map_chapters", "0"]
 
 
+def _text_file_inputs(plan: ConversionPlan) -> list[Path]:
+    return [subtitle.text_file for subtitle in plan.subtitles if subtitle.text_file is not None]
+
+
+def _subtitle_map_args(subtitle_plans: list[SubtitlePlan]) -> list[str]:
+    """Map each subtitle, taking those read into text files from the inputs after the source."""
+    args = []
+    text_file_input = 1
+    for output_index, subtitle in enumerate(subtitle_plans):
+        if subtitle.text_file is None:
+            args += ["-map", f"0:{subtitle.stream.index}"]
+            continue
+        args += ["-map", f"{text_file_input}:0"]
+        text_file_input += 1
+        stream = subtitle.stream
+        args += [f"-metadata:s:s:{output_index}", f"language={stream.language or 'und'}"]
+        if stream.title:
+            args += [f"-metadata:s:s:{output_index}", f"title={stream.title}"]
+        dispositions = [
+            name
+            for name, is_set in (("default", stream.is_default), ("forced", stream.is_forced))
+            if is_set
+        ]
+        args += [f"-disposition:s:{output_index}", "+".join(dispositions) or "0"]
+    return args
+
+
 def _audio_and_video_streams(plan: ConversionPlan) -> list[StreamInfo]:
     return [
         *([plan.video.stream] if plan.video else []),
@@ -80,8 +107,8 @@ def _audio_and_video_streams(plan: ConversionPlan) -> list[StreamInfo]:
 
 
 def _single_file_output_args(plan: ConversionPlan, output_path: Path) -> list[str]:
-    subtitle_streams = [subtitle.stream for subtitle in plan.subtitles]
-    args = _stream_map_args([*_audio_and_video_streams(plan), *subtitle_streams])
+    args = _stream_map_args(_audio_and_video_streams(plan))
+    args += _subtitle_map_args(plan.subtitles)
     args += _video_codec_args(plan.video, plan.container.key) if plan.video else ["-vn"]
     args += _audio_codec_args(plan.audio)
     args += _subtitle_codec_args(plan.subtitles)
@@ -151,4 +178,6 @@ def build_conversion_args(
     args = [*_input_args(ffmpeg_path, plan), "-i", str(media_info.path)]
     if plan.container.is_dash:
         return args + _dash_output_args(plan, output_path)
+    for text_file in _text_file_inputs(plan):
+        args += ["-i", str(text_file)]
     return args + _single_file_output_args(plan, output_path)

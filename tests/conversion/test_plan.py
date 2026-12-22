@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import pytest
 
 from kiln.conversion.codecs import CONTAINERS, VIDEO_CODECS, compatible_video_codecs
@@ -129,6 +131,53 @@ def test_subtitles_per_container(movie: MediaInfo) -> None:
     ]
     assert any("image-based" in warning for warning in mp4.warnings)
     assert avi.subtitles == []
+
+
+@pytest.mark.parametrize(("container", "codec"), [("mp4", "mov_text"), ("dash", "webvtt")])
+def test_image_subtitles_become_text_when_ocr_reads_their_language(
+    movie: MediaInfo, container: str, codec: str
+) -> None:
+    settings = EncodeSettings(container=container, video_codec="h264")
+    text_file = Path("C:/ocr/subtitle-4.vtt")
+    planned = plan_conversion(movie, settings, ocr_languages=frozenset({"eng"}))
+    read = plan_conversion(
+        movie, settings, ocr_languages=frozenset({"eng"}), ocr_files={4: text_file}
+    )
+
+    assert [(s.stream.index, s.codec, s.text_file) for s in read.subtitles][1] == (
+        4,
+        codec,
+        text_file,
+    )
+    assert [stream.index for stream in planned.subtitles_read_with_ocr] == [4]
+    assert not any("image-based" in warning for warning in read.warnings)
+
+
+def test_mkv_keeps_image_subtitles_without_ocr(movie: MediaInfo) -> None:
+    plan = plan_conversion(
+        movie, EncodeSettings(container="mkv", video_codec="h264"), ocr_languages=frozenset({"eng"})
+    )
+    assert plan.subtitles_read_with_ocr == []
+
+
+@pytest.mark.parametrize(
+    ("ocr_languages", "hint"),
+    [
+        (None, "Install seconv and Tesseract to read them as text with OCR."),
+        (frozenset({"fra"}), "Install Tesseract language data for eng to read them."),
+    ],
+    ids=["no OCR", "missing language"],
+)
+def test_left_out_image_subtitles_say_how_to_read_them(
+    movie: MediaInfo, ocr_languages: frozenset[str] | None, hint: str
+) -> None:
+    plan = plan_conversion(
+        movie, EncodeSettings(container="dash", video_codec="h264"), ocr_languages=ocr_languages
+    )
+    assert (
+        "1 image-based subtitle track(s) cannot be stored in DASH export (MP4) and were left out. "
+        + hint
+    ) in plan.warnings
 
 
 def test_every_container_offers_compatible_codecs() -> None:

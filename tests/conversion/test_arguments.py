@@ -1,10 +1,11 @@
+import dataclasses
 from pathlib import Path
 
 from kiln.conversion.arguments import build_conversion_args
 from kiln.conversion.plan import plan_conversion
 from kiln.ffmpeg.probe import MediaInfo
 from kiln.settings import EncodeSettings
-from tests.media_factories import audio_stream, make_media_info
+from tests.media_factories import audio_stream, make_media_info, subtitle_stream, video_stream
 
 OUTPUT_PATH = Path("C:/out/movie.mp4")
 
@@ -80,3 +81,27 @@ def test_audio_only_file() -> None:
     media_info = make_media_info(audio_stream(0, codec="flac", channels=2))
     args = _conversion_args(media_info, EncodeSettings(container="mkv", video_codec="h264"))
     assert "-vn" in args
+
+
+def test_subtitles_read_with_ocr_are_extra_inputs_with_their_language_and_flags() -> None:
+    forced_pgs = dataclasses.replace(
+        subtitle_stream(3, "hdmv_pgs_subtitle"), title="Signs", is_forced=True
+    )
+    media_info = make_media_info(video_stream(0), audio_stream(1), subtitle_stream(2), forced_pgs)
+    text_file = Path("C:/ocr/subtitle-3.vtt")
+    plan = plan_conversion(
+        media_info,
+        EncodeSettings(container="mp4", video_codec="copy"),
+        ocr_languages=frozenset({"eng"}),
+        ocr_files={3: text_file},
+    )
+    args = build_conversion_args("ffmpeg", media_info, plan, OUTPUT_PATH)
+
+    inputs = [args[i + 1] for i, arg in enumerate(args) if arg == "-i"]
+    assert inputs == [str(media_info.path), str(text_file)]
+    maps = [args[i + 1] for i, arg in enumerate(args) if arg == "-map"]
+    assert maps == ["0:0", "0:1", "0:2", "1:0"]
+    assert _value_after(args, "-c:s:1") == "mov_text"
+    assert _value_after(args, "-metadata:s:s:1") == "language=eng"
+    assert "title=Signs" in args
+    assert _value_after(args, "-disposition:s:1") == "forced"

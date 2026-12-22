@@ -1,5 +1,7 @@
 """The job step that reads image subtitle tracks as WebVTT files with OCR."""
 
+import shutil
+import tempfile
 import threading
 from collections.abc import Callable
 from pathlib import Path
@@ -12,6 +14,8 @@ from kiln.ocr.recognition import build_seconv_args, run_seconv, tidy_webvtt, tra
 from kiln.ocr.tools import OcrTools
 
 READING_SUBTITLES_LABEL = "Reading subtitles (OCR)"
+OCR_REASON = "subtitles were read with OCR, which can misread text"
+OCR_PROGRESS_WEIGHT = 0.15
 _COPY_PROGRESS_SHARE = 0.1
 
 
@@ -86,3 +90,29 @@ def read_image_subtitles(
         text_files[stream.index] = text_file
     on_progress(1.0)
     return text_files
+
+
+def read_image_subtitles_into_new_folder(
+    tools: FFmpegTools,
+    ocr_tools: OcrTools,
+    media_info: MediaInfo,
+    streams: list[StreamInfo],
+    on_progress: Callable[[float], None],
+    cancel_event: threading.Event,
+) -> tuple[Path, dict[int, Path]] | None:
+    """Read the tracks into a new temporary folder, which the caller removes when done.
+
+    Returns None when cancelled and raises SubtitleOcrError when a track can't be read.
+    """
+    folder = Path(tempfile.mkdtemp(prefix="kiln-ocr-"))
+    try:
+        text_files = read_image_subtitles(
+            tools, ocr_tools, media_info, streams, folder, on_progress, cancel_event
+        )
+    except BaseException:
+        shutil.rmtree(folder, ignore_errors=True)
+        raise
+    if text_files is None:
+        shutil.rmtree(folder, ignore_errors=True)
+        return None
+    return folder, text_files

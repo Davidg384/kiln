@@ -1,7 +1,5 @@
 """The steps the Bflix preset adds to a job: the decision, the size check and OCR."""
 
-import shutil
-import tempfile
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -22,19 +20,22 @@ from kiln.conversion.plan import ConversionPlan
 from kiln.ffmpeg.executables import FFmpegTools
 from kiln.ffmpeg.probe import MediaInfo, ProbeError, video_packet_bytes
 from kiln.jobs.size_check import run_size_check, sampled_seconds
-from kiln.jobs.subtitle_ocr import READING_SUBTITLES_LABEL, read_image_subtitles
+from kiln.jobs.subtitle_ocr import (
+    OCR_PROGRESS_WEIGHT,
+    OCR_REASON,
+    READING_SUBTITLES_LABEL,
+    read_image_subtitles_into_new_folder,
+)
 from kiln.ocr.tools import OcrTools
 from kiln.settings import EncodeSettings
 
 CHECKING_SIZE_LABEL = "Checking size"
 LEFT_OUT_TRACKS_REASON = "some tracks were left out"
-OCR_REASON = "subtitles were read with OCR, which can misread text"
-_OCR_PROGRESS_WEIGHT = 0.15
 
 
 @dataclass(frozen=True)
-class BflixChoice:
-    """How to convert one file, or why not to, once the size check has run."""
+class PreparedConversion:
+    """How to convert one file, or why not to, once the steps before the conversion have run."""
 
     plan: ConversionPlan | None = None
     skip_reason: str | None = None
@@ -67,31 +68,6 @@ def _keep_source_reason(decision: BflixDecision) -> str | None:
     return " and ".join(reasons) or None
 
 
-def _read_with_ocr(
-    tools: FFmpegTools,
-    ocr_tools: OcrTools,
-    media_info: MediaInfo,
-    decision: BflixDecision,
-    on_progress: Callable[[float], None],
-    cancel_event: threading.Event,
-) -> tuple[Path, dict[int, Path] | None]:
-    folder = Path(tempfile.mkdtemp(prefix="kiln-ocr-"))
-    try:
-        text_files = read_image_subtitles(
-            tools,
-            ocr_tools,
-            media_info,
-            list(decision.ocr_subtitles),
-            folder,
-            on_progress,
-            cancel_event,
-        )
-    except BaseException:
-        shutil.rmtree(folder, ignore_errors=True)
-        raise
-    return folder, text_files
-
-
 def choose_bflix_conversion(
     tools: FFmpegTools,
     media_info: MediaInfo,
@@ -101,7 +77,7 @@ def choose_bflix_conversion(
     on_progress: Callable[[float, str], None],
     cancel_event: threading.Event,
     ocr_tools: OcrTools | None = None,
-) -> BflixChoice:
+) -> PreparedConversion:
     """Decide, size-check playable video, read image subtitles, and return the conversion.
 
     Raises PlanError when no plan is possible, SizeCheckError when the check fails and
@@ -111,7 +87,7 @@ def choose_bflix_conversion(
     ocr_languages = ocr_tools.languages if ocr_tools else None
     decision = decide(media_info, settings, ocr_languages)
     if decision.skip_reason:
-        return BflixChoice(skip_reason=decision.skip_reason)
+        return PreparedConversion(skip_reason=decision.skip_reason)
 
     def plan(encodes_video: bool, ocr_files: dict[int, Path] | None = None) -> ConversionPlan:
         return plan_bflix_conversion(
@@ -142,36 +118,36 @@ def choose_bflix_conversion(
             cancel_event,
         )
         if check is None:
-            return BflixChoice(cancelled=True)
+            return PreparedConversion(cancelled=True)
         encodes_video = check.is_worth_encoding(settings.bflix_min_saving_percent)
         outcome = check.outcome(encodes_video)
         if not encodes_video and is_already_fine(
             media_info, decision, _index_comes_first(media_info.path)
         ):
-            return BflixChoice(skip_reason=ALREADY_FINE, outcome=outcome)
+            return PreparedConversion(skip_reason=ALREADY_FINE, outcome=outcome)
     checks_output_size = decision.video is VideoAction.ENCODE
 
     ocr_folder = None
     ocr_files = None
     if decision.ocr_subtitles and ocr_tools is not None:
-        ocr_weight = (1.0 - progress_used) * _OCR_PROGRESS_WEIGHT
+        ocr_weight = (1.0 - progress_used) * OCR_PROGRESS_WEIGHT
         ocr_start = progress_used
         on_progress(ocr_start, READING_SUBTITLES_LABEL)
-        ocr_folder, ocr_files = _read_with_ocr(
+        read = read_image_subtitles_into_new_folder(
             tools,
             ocr_tools,
             media_info,
-            decision,
+            list(decision.ocr_subtitles),
             lambda fraction: on_progress(
                 ocr_start + fraction * ocr_weight, READING_SUBTITLES_LABEL
             ),
             cancel_event,
         )
-        if ocr_files is None:
-            shutil.rmtree(ocr_folder, ignore_errors=True)
-            return BflixChoice(cancelled=True)
+        if read is None:
+            return PreparedConversion(cancelled=True)
+        ocr_folder, ocr_files = read
         progress_used += ocr_weight
-    return BflixChoice(
+    return PreparedConversion(
         plan(encodes_video, ocr_files),
         outcome=outcome,
         keep_source_reason=_keep_source_reason(decision),

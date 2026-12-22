@@ -23,9 +23,11 @@ uses FFmpeg for the encoding and PySide6 (Qt) for the interface.
 - **Containers**: MP4, MKV, WebM, MOV, M4V and AVI, plus DASH streams for web
   players. Only codecs the container can hold are offered.
 - **Bflix preset** that decides per file how to make it stream in a browser,
-  with the least disk space and without silently losing a track. Image
-  subtitles (DVD, Blu-ray) can be read as text with OCR. See
+  with the least disk space and without silently losing a track. See
   [The Bflix preset](#the-bflix-preset).
+- **Image subtitles as text**: DVD and Blu-ray subtitles are read with OCR
+  for containers that only hold text subtitles (MP4, MOV, M4V, WebM and DASH).
+  See [Image subtitles and OCR](#image-subtitles-and-ocr).
 - **DASH export** for web players such as dash.js and react-player. Video is
   AV1 or H.264 and audio is AAC, with one MP4 file per track. Each audio
   language becomes its own selectable track, and text subtitles become WebVTT
@@ -99,15 +101,20 @@ own name, it gets a `_converted` suffix instead.
 ### Image subtitles and OCR
 
 DVD (VobSub) and Blu-ray (PGS) subtitles are pictures of text, which browsers
-can't show. With [seconv](https://github.com/SubtitleEdit/subtitleedit), Subtitle
-Edit's command-line converter, and [Tesseract](https://github.com/tesseract-ocr/tesseract)
-installed, the Bflix preset reads them as text:
+can't show and only MKV can hold. With
+[seconv](https://github.com/SubtitleEdit/subtitleedit), Subtitle Edit's
+command-line converter, and [Tesseract](https://github.com/tesseract-ocr/tesseract)
+installed, Kiln reads them as text whenever the output can't keep the pictures:
+in the Bflix preset and in MP4, MOV, M4V, WebM and DASH exports. MKV keeps them
+as they are.
 
 1. FFmpeg copies the image tracks out of the source, each into a file of its
    own, so their cues keep the source's timeline.
 2. seconv reads each one with Tesseract, in the track's language (English when
    the track has none), and writes WebVTT.
-3. The WebVTT files go into the DASH export like any other subtitle track.
+3. The WebVTT files go into the output like any other subtitle track: as files
+   beside a DASH manifest, or as text tracks in an MP4, MOV, M4V or WebM, with
+   the track's language, title and default or forced flag.
 
 This shows as "Reading subtitles (OCR)" and can be stopped. OCR can misread
 text, so the source is always kept, and a track it can't read fails the job.
@@ -115,7 +122,8 @@ A track whose language Tesseract has no data for is left out with a warning
 that names the language. The log says at start-up whether OCR is set up and
 which languages Tesseract has.
 
-To set it up on Windows:
+The [installer](#installing-and-starting) can set both up and add languages.
+To set it up by hand on Windows:
 
 - Tesseract: `winget install UB-Mannheim.TesseractOCR`. It comes with English
   only. For other languages, put their `.traineddata` files from
@@ -126,8 +134,9 @@ To set it up on Windows:
   and unzip it into `C:\Program Files\SeConv`. The Subtitle Edit installer
   doesn't include it.
 
-Kiln looks for seconv on `PATH` and in `SeConv` or `Subtitle Edit` folders under
-`Program Files`, `%LOCALAPPDATA%\Programs` and `C:\`, or in a folder chosen with
+Kiln looks for seconv on `PATH`, in `SeConv` or `Subtitle Edit` folders under
+`Program Files`, `%LOCALAPPDATA%\Programs` and `C:\`, in
+`~/.local/share/kiln/SeConv` on Linux and macOS, or in a folder chosen with
 **Tools → Locate seconv (OCR)…**. It looks for Tesseract on `PATH`, beside
 seconv and in `Tesseract-OCR` folders in the same places.
 
@@ -165,7 +174,8 @@ The manifest marks the source's default audio track as the main one and keeps
 track titles as labels, so players can show names like "English 5.1". Forced
 subtitles get the `forced-subtitle` role. Image
 subtitles (such as Blu-ray PGS) can't be converted to WebVTT by FFmpeg and are
-left out with a warning; the Bflix preset can [read them with OCR](#image-subtitles-and-ocr).
+read as text with [OCR](#image-subtitles-and-ocr) when it is set up, and left out
+with a warning otherwise.
 
 Upload the whole folder to a web server and point the player at the manifest.
 Opening it from disk (`file://`) doesn't work. With
@@ -202,6 +212,9 @@ you.
 
 ## Requirements
 
+The [installer](#installing-and-starting) offers to install whichever of these
+are missing.
+
 - Python 3.11+
 - FFmpeg with ffprobe. On Windows: `winget install Gyan.FFmpeg`. The app looks
   on `PATH`, in winget's package folder, in `C:\ffmpeg\bin` and in
@@ -218,11 +231,29 @@ Run the installer once from the project folder:
 - Windows: double-click `install.cmd`, or run it in a terminal.
 - Linux and macOS: run `./install.sh` in a terminal.
 
-It needs Python 3.11 or newer and says so if it can't find it. It creates a
-Python environment in `.venv` with Kiln and its dependencies, or leaves an
-existing one alone, and then offers a desktop shortcut with Kiln's icon that
-runs the start script. On Linux the shortcut is a `kiln.desktop` file on the
-desktop; on macOS it is a small `Kiln.app`.
+It asks before installing anything, and installs with winget on Windows,
+Homebrew on macOS, and apt, dnf or pacman on Linux (with `sudo` when not run as
+root). It:
+
+1. Finds Python 3.11 or newer, or offers to install it. If Python is still
+   missing, it says Python is required and stops.
+2. Creates a Python environment in `.venv` with Kiln and its dependencies, or
+   leaves an existing one alone. On Debian and Ubuntu it offers to install
+   `python3-venv` if Python lacks it.
+3. Checks for FFmpeg, and for Tesseract and seconv, which read image subtitles
+   with OCR, the same way Kiln looks for them, and offers to install those
+   missing. seconv comes from Subtitle Edit's latest release and goes in
+   `%LOCALAPPDATA%\Programs\SeConv` (Windows) or `~/.local/share/kiln/SeConv`,
+   which need no administrator rights.
+4. Lists Tesseract's languages and offers to add more, such as `jpn` for
+   Japanese subtitles. They come from
+   [tessdata_fast](https://github.com/tesseract-ocr/tessdata_fast); copying them
+   into Tesseract's folder can need an administrator prompt or `sudo`.
+5. Offers a desktop shortcut with Kiln's icon that runs the start script. On
+   Linux the shortcut is a `kiln.desktop` file on the desktop; on macOS it is a
+   small `Kiln.app`.
+
+Run it again at any time to install something you skipped.
 
 Start Kiln with `start-kiln.cmd` (Windows) or `./start-kiln.sh` (Linux and
 macOS), or the shortcut. If the environment isn't set up yet, the start script
@@ -286,7 +317,8 @@ and on every push to `main` (`.github/workflows/ci.yml`).
 ### Layout
 
 `install.cmd`, `install.sh`, `start-kiln.cmd` and `start-kiln.sh` are in the project
-folder. `packaging/icons/` holds the shortcut icons (`.ico`, `.png`, `.icns`); after
+folder; the installers run `packaging/install_tools.py` to install FFmpeg, Tesseract,
+seconv and Tesseract languages. `packaging/icons/` holds the shortcut icons (`.ico`, `.png`, `.icns`); after
 changing `kiln.svg`, run `python packaging/make_icons.py` to render them again.
 
 The package lives in `src/kiln/`, and `tests/` mirrors its sub-packages.

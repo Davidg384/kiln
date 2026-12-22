@@ -51,7 +51,8 @@ _FFMPEG_HELP = (
     "and restart the app, or choose the folder that contains ffmpeg.exe and ffprobe.exe."
 )
 _OCR_MISSING = (
-    "OCR: seconv and Tesseract not found, so Bflix leaves image subtitles (PGS, VobSub) out"
+    "OCR: seconv and Tesseract not found, so image subtitles (PGS, VobSub) are left out "
+    "of outputs that can only hold text subtitles"
 )
 
 

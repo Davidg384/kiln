@@ -24,7 +24,7 @@ from kiln.conversion.plan import (
     plan_conversion,
 )
 from kiln.ffmpeg.probe import MediaInfo, StreamInfo
-from kiln.ocr.tools import OCR_SUBTITLE_CODECS, tesseract_language
+from kiln.ocr.tools import can_read_with_ocr, missing_ocr_languages
 from kiln.settings import EncodeSettings
 
 PLAIN_MP4 = "mp4"
@@ -149,14 +149,6 @@ def text_subtitles(media_info: MediaInfo) -> list[StreamInfo]:
     ]
 
 
-def _can_read_with_ocr(stream: StreamInfo, ocr_languages: frozenset[str] | None) -> bool:
-    return (
-        ocr_languages is not None
-        and stream.codec in OCR_SUBTITLE_CODECS
-        and tesseract_language(stream.language) in ocr_languages
-    )
-
-
 def decide(
     media_info: MediaInfo,
     settings: EncodeSettings,
@@ -167,17 +159,8 @@ def decide(
     image_subtitles = [
         stream for stream in media_info.subtitle_streams if stream.codec not in TEXT_SUBTITLE_CODECS
     ]
-    ocr_subtitles = [s for s in image_subtitles if _can_read_with_ocr(s, ocr_languages)]
+    ocr_subtitles = [s for s in image_subtitles if can_read_with_ocr(s, ocr_languages)]
     unexportable_subtitles = [s for s in image_subtitles if s not in ocr_subtitles]
-    missing_ocr_languages = []
-    if ocr_languages is not None:
-        missing_ocr_languages = sorted(
-            {
-                tesseract_language(stream.language)
-                for stream in unexportable_subtitles
-                if stream.codec in OCR_SUBTITLE_CODECS
-            }
-        )
     video, encode_reason = _video_decision(media_info, settings)
     has_subtitles = bool(texts or ocr_subtitles)
     form = DASH_EXPORT if len(media_info.audio_streams) > 1 or has_subtitles else PLAIN_MP4
@@ -192,7 +175,7 @@ def decide(
         left_out,
         skip_reason,
         tuple(ocr_subtitles),
-        tuple(missing_ocr_languages),
+        tuple(missing_ocr_languages(unexportable_subtitles, ocr_languages)),
     )
 
 
