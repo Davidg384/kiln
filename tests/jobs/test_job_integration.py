@@ -1,6 +1,5 @@
 """End-to-end jobs against a real FFmpeg; skipped when FFmpeg is not installed."""
 
-import struct
 import subprocess
 import threading
 import xml.etree.ElementTree as ElementTree
@@ -8,11 +7,12 @@ from pathlib import Path
 
 import pytest
 
-from kiln.conversion.dash import sidx_byte_range
+from kiln.conversion.mp4_boxes import sidx_byte_range
 from kiln.ffmpeg.executables import FFmpegTools, list_compiled_encoders, locate_ffmpeg
 from kiln.ffmpeg.probe import probe_media_file
 from kiln.jobs.job import JobContext, JobRequest, JobResult, estimate_job, run_job
 from kiln.settings import EncodeSettings, OutputSettings
+from tests.mp4_helpers import sidx_durations
 
 INSTALLED_TOOLS = locate_ffmpeg()
 pytestmark = pytest.mark.skipif(INSTALLED_TOOLS is None, reason="FFmpeg is not installed")
@@ -242,24 +242,6 @@ def test_dash_export_has_selectable_audio_and_subtitles(
         assert [stream.codec for stream in track.streams] == ["av1" if track_number == 0 else "aac"]
 
 
-def _sidx_durations(track_path: Path) -> list[float]:
-    """Durations of the subsegments that the track's sidx box lists, in seconds."""
-    first_byte, last_byte = sidx_byte_range(track_path)
-    with track_path.open("rb") as file:
-        file.seek(first_byte)
-        box = file.read(last_byte - first_byte + 1)
-    version = box[8]
-    timescale = struct.unpack(">I", box[16:20])[0]
-    references_start = 32 if version == 0 else 40
-    (reference_count,) = struct.unpack(">H", box[references_start - 2 : references_start])
-    durations = []
-    for number in range(reference_count):
-        offset = references_start + number * 12
-        _, duration, _ = struct.unpack(">III", box[offset : offset + 12])
-        durations.append(duration / timescale)
-    return durations
-
-
 @pytest.fixture
 def copied_source(tmp_path: Path, tools: FFmpegTools) -> Path:
     """60 seconds at 23.976 fps with a keyframe every 10.4 seconds and two audio tracks."""
@@ -306,12 +288,12 @@ def test_copied_video_is_indexed_at_its_own_keyframes(
         assert initialization is not None
         assert initialization.get("range") == f"0-{first_byte - 1}"
 
-    video_durations = _sidx_durations(output_folder / "track-0.mp4")
+    video_durations = sidx_durations(output_folder / "track-0.mp4")
     assert len(video_durations) == 6
     assert video_durations[0] == pytest.approx(250 * 1001 / 24000, abs=0.01)
     assert sum(video_durations) == pytest.approx(60, abs=1 / 23.976)
     for audio_track in ("track-1.mp4", "track-2.mp4"):
-        assert sum(_sidx_durations(output_folder / audio_track)) == pytest.approx(60, abs=0.05)
+        assert sum(sidx_durations(output_folder / audio_track)) == pytest.approx(60, abs=0.05)
 
 
 def _write_test_video(path: Path, tools: FFmpegTools, seconds: int) -> None:

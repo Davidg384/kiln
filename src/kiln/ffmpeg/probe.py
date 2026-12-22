@@ -9,6 +9,7 @@ from typing import Any
 from kiln.ffmpeg.executables import run_hidden_command
 
 _ASSUMED_AUDIO_BIT_RATE = 128_000
+_PACKET_SCAN_TIMEOUT_SECONDS = 600
 
 
 class ProbeError(Exception):
@@ -68,6 +69,7 @@ class MediaInfo:
     bit_rate: int | None
     format_name: str
     streams: tuple[StreamInfo, ...] = field(default_factory=tuple)
+    start_time: float = 0.0
 
     @property
     def video_stream(self) -> StreamInfo | None:
@@ -182,6 +184,7 @@ def parse_probe_output(path: Path, file_size: int, probe_data: dict[str, Any]) -
         bit_rate=_to_int(format_section.get("bit_rate")),
         format_name=format_section.get("format_name", ""),
         streams=streams,
+        start_time=float(format_section.get("start_time") or 0),
     )
 
 
@@ -210,3 +213,42 @@ def probe_media_file(ffprobe_path: str, path: Path) -> MediaInfo:
     if media_info.video_stream is None and not media_info.audio_streams:
         raise ProbeError("No video or audio streams found")
     return media_info
+
+
+def _packet_time(packet: dict[str, Any]) -> float | None:
+    for key in ("pts_time", "dts_time"):
+        try:
+            return float(packet[key])
+        except (KeyError, TypeError, ValueError):
+            continue
+    return None
+
+
+def video_packet_bytes(
+    ffprobe_path: str, path: Path, stream_index: int, window: tuple[float, float] | None = None
+) -> int:
+    """Total size of a video stream's packets, or of those timed within ``(start, end)``.
+
+    The window is in the file's own timestamps, so it includes the format's start time.
+    """
+    args = [ffprobe_path, "-v", "error", "-select_streams", str(stream_index)]
+    if window is not None:
+        start, end = window
+        args += ["-read_intervals", f"{start:.3f}%{end:.3f}"]
+    args += ["-show_entries", "packet=pts_time,dts_time,size", "-of", "json", str(path)]
+    try:
+        result = run_hidden_command(args, timeout=_PACKET_SCAN_TIMEOUT_SECONDS)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ProbeError(f"Could not run ffprobe: {exc}") from exc
+    if result.returncode != 0:
+        raise ProbeError(result.stderr.strip() or "ffprobe failed")
+    try:
+        packets = json.loads(result.stdout).get("packets") or []
+    except ValueError as exc:
+        raise ProbeError("ffprobe returned unreadable output") from exc
+    total = 0
+    for packet in packets:
+        time = _packet_time(packet)
+        if window is None or (time is not None and window[0] <= time < window[1]):
+            total += _to_int(packet.get("size")) or 0
+    return total

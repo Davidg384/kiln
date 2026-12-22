@@ -10,7 +10,6 @@ from kiln.conversion.dash import (
     complete_manifest,
     generated_files,
     keyframe_interval,
-    sidx_byte_range,
     subtitle_files,
 )
 from kiln.conversion.plan import ConversionPlan, plan_conversion
@@ -54,10 +53,6 @@ FFMPEG_MANIFEST = f"""<?xml version="1.0" encoding="utf-8"?>
 
 def _box(kind: bytes, size: int) -> bytes:
     return struct.pack(">I4s", size, kind) + bytes(size - 8)
-
-
-def _large_box(kind: bytes, size: int) -> bytes:
-    return struct.pack(">I4sQ", 1, kind, size) + bytes(size - 16)
 
 
 def _write_track_file(path: Path, moov_size: int = 700) -> None:
@@ -157,37 +152,6 @@ def test_dash_offers_only_av1_h264_and_aac() -> None:
 def test_keyframe_interval_matches_segment_length() -> None:
     assert keyframe_interval(24.0) == 96
     assert keyframe_interval(0.0) == 120
-
-
-def test_sidx_byte_range_reads_box_headers(tmp_path: Path) -> None:
-    track = tmp_path / "track-0.mp4"
-    _write_track_file(track)
-    assert sidx_byte_range(track) == (732, 783)
-
-
-def test_sidx_byte_range_follows_64_bit_box_sizes(tmp_path: Path) -> None:
-    track = tmp_path / "track-0.mp4"
-    track.write_bytes(_box(b"ftyp", 24) + _large_box(b"moov", 300) + _box(b"sidx", 40))
-    assert sidx_byte_range(track) == (324, 363)
-
-
-@pytest.mark.parametrize(
-    "contents",
-    [
-        _box(b"ftyp", 24) + _box(b"moov", 300) + _box(b"moof", 50),
-        _box(b"ftyp", 24) + struct.pack(">I4s", 0, b"mdat") + bytes(100) + _box(b"sidx", 40),
-        _box(b"ftyp", 24) + struct.pack(">I4s", 5000, b"moov") + bytes(100),
-        _box(b"ftyp", 24) + struct.pack(">I4s", 4, b"moov") + bytes(100),
-    ],
-    ids=["no sidx", "box to end of file", "box past end of file", "box smaller than header"],
-)
-def test_sidx_byte_range_rejects_files_without_a_reachable_index(
-    tmp_path: Path, contents: bytes
-) -> None:
-    track = tmp_path / "track-0.mp4"
-    track.write_bytes(contents)
-    with pytest.raises(ValueError):
-        sidx_byte_range(track)
 
 
 def _complete_sample_manifest(folder: Path) -> ElementTree.Element:

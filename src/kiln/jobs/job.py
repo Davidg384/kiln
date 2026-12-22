@@ -12,6 +12,7 @@ from pathlib import Path
 from send2trash import send2trash
 
 from kiln.conversion.arguments import build_conversion_args
+from kiln.conversion.bflix import VideoAction, decide, plan_bflix_conversion
 from kiln.conversion.dash import (
     FFMPEG_MANIFEST_FILE_NAME,
     MANIFEST_FILE_NAME,
@@ -39,6 +40,8 @@ from kiln.files.output_paths import (
     tracks_directory,
 )
 from kiln.files.output_replacement import replace_output_files
+from kiln.jobs.bflix_job import BflixChoice, choose_bflix_conversion, output_size_warning
+from kiln.jobs.size_check import SizeCheckError
 from kiln.settings import EncodeSettings, OutputSettings
 
 _EXTRACTION_PROGRESS_WEIGHT = 0.15
@@ -69,6 +72,17 @@ class JobRequest:
     def converts(self) -> bool:
         return not (self.extracts_tracks and self.output_settings.extract_only)
 
+    @property
+    def uses_bflix(self) -> bool:
+        return self.encode_settings.bflix and self.converts
+
+    @property
+    def conversion_output_settings(self) -> OutputSettings:
+        """Bflix takes episode titles from file names, so its outputs keep the source's name."""
+        if self.encode_settings.bflix:
+            return dataclasses.replace(self.output_settings, filename_suffix="")
+        return self.output_settings
+
     def extraction_streams(self) -> list[StreamInfo]:
         if self.selected_tracks is None:
             return default_extraction_streams(
@@ -79,6 +93,17 @@ class JobRequest:
         ]
 
     def plan_conversion(self, context: JobContext) -> ConversionPlan:
+        """The conversion to run. For Bflix, the one before the size check decides."""
+        if self.encode_settings.bflix:
+            decision = decide(self.media_info, self.encode_settings)
+            return plan_bflix_conversion(
+                self.media_info,
+                self.encode_settings,
+                decision,
+                decision.video is VideoAction.ENCODE,
+                context.gpu_encoders,
+                context.available_encoders,
+            )
         return plan_conversion(
             self.media_info,
             self.encode_settings,
@@ -104,6 +129,8 @@ class JobResult:
     source_deleted: bool = False
     source_kept_reason: str | None = None
     output_size: int = 0
+    skipped_reason: str | None = None
+    outcome: str | None = None
 
     @property
     def succeeded(self) -> bool:
@@ -127,6 +154,10 @@ def estimate_job(request: JobRequest, context: JobContext) -> SizeEstimate:
     warnings: tuple[str, ...] = ()
     if request.extracts_tracks:
         total_size += estimate_extraction_size(request.media_info, request.extraction_streams())
+    if request.uses_bflix and (
+        skip_reason := decide(request.media_info, request.encode_settings).skip_reason
+    ):
+        return SizeEstimate(None, skip_reason)
     if request.converts:
         try:
             plan = request.plan_conversion(context)
@@ -158,15 +189,13 @@ def _extraction_step(
 
 
 def _conversion_step(
-    request: JobRequest, context: JobContext, progress_weight: float, warnings: list[str]
+    request: JobRequest, context: JobContext, plan: ConversionPlan, progress_weight: float
 ) -> _FFmpegStep:
-    plan = request.plan_conversion(context)
-    warnings.extend(plan.warnings)
     if plan.container.is_dash:
         return _dash_conversion_step(request, context, plan, progress_weight)
     source = request.media_info.path
     output_path = conversion_output_path(
-        source, request.source_root, request.output_settings, plan.container.extension
+        source, request.source_root, request.conversion_output_settings, plan.container.extension
     )
     output_path = available_output_path(
         output_path, request.output_settings.overwrite, protected_path=source
@@ -195,7 +224,7 @@ def _dash_conversion_step(
 ) -> _FFmpegStep:
     source = request.media_info.path
     output_folder = available_output_path(
-        dash_output_directory(source, request.source_root, request.output_settings),
+        dash_output_directory(source, request.source_root, request.conversion_output_settings),
         request.output_settings.overwrite,
         protected_path=source,
     )
@@ -219,14 +248,22 @@ def _dash_conversion_step(
     )
 
 
-def _plan_steps(request: JobRequest, context: JobContext, warnings: list[str]) -> list[_FFmpegStep]:
+def _plan_steps(
+    request: JobRequest,
+    context: JobContext,
+    warnings: list[str],
+    conversion_plan: ConversionPlan | None,
+    total_weight: float,
+) -> list[_FFmpegStep]:
     steps = []
-    extraction_weight = _EXTRACTION_PROGRESS_WEIGHT if request.converts else 1.0
+    extraction_weight = total_weight * (_EXTRACTION_PROGRESS_WEIGHT if request.converts else 1.0)
     if request.extracts_tracks and (step := _extraction_step(request, context, extraction_weight)):
         steps.append(step)
     if request.converts:
-        remaining_weight = 1.0 - sum(step.progress_weight for step in steps)
-        steps.append(_conversion_step(request, context, remaining_weight, warnings))
+        plan = conversion_plan or request.plan_conversion(context)
+        warnings.extend(plan.warnings)
+        remaining_weight = total_weight - sum(step.progress_weight for step in steps)
+        steps.append(_conversion_step(request, context, plan, remaining_weight))
     return steps
 
 
@@ -285,6 +322,35 @@ def _last_error_line(error_output: str, returncode: int) -> str:
     return lines[-1] if lines else f"FFmpeg exited with code {returncode}"
 
 
+def _choose_bflix_conversion(
+    request: JobRequest,
+    context: JobContext,
+    on_progress: ProgressCallback,
+    cancel_event: threading.Event,
+    result: JobResult,
+) -> BflixChoice | None:
+    """Run the Bflix decision and size check; None when the job ends there."""
+    try:
+        choice = choose_bflix_conversion(
+            context.tools,
+            request.media_info,
+            request.encode_settings,
+            context.gpu_encoders,
+            context.available_encoders,
+            on_progress,
+            cancel_event,
+        )
+    except (PlanError, SizeCheckError) as exc:
+        result.error = str(exc)
+        return None
+    result.outcome = choice.outcome
+    result.cancelled = choice.cancelled
+    result.skipped_reason = choice.skip_reason
+    if choice.cancelled or choice.skip_reason:
+        return None
+    return choice
+
+
 def run_job(
     request: JobRequest,
     context: JobContext,
@@ -292,8 +358,20 @@ def run_job(
     cancel_event: threading.Event,
 ) -> JobResult:
     result = JobResult()
+    bflix_choice = BflixChoice()
+    if request.uses_bflix:
+        choice = _choose_bflix_conversion(request, context, on_progress, cancel_event, result)
+        if choice is None:
+            return result
+        bflix_choice = choice
     try:
-        steps = _plan_steps(request, context, result.warnings)
+        steps = _plan_steps(
+            request,
+            context,
+            result.warnings,
+            bflix_choice.plan,
+            1.0 - bflix_choice.progress_used,
+        )
     except PlanError as exc:
         result.error = str(exc)
         return result
@@ -302,7 +380,7 @@ def run_job(
         return result
 
     duration = request.media_info.duration
-    completed_weight = 0.0
+    completed_weight = bflix_choice.progress_used
     for step in steps:
         for path in step.output_paths:
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -343,8 +421,18 @@ def run_job(
         result.output_size += _size_on_disk(step)
         completed_weight += step.progress_weight
 
+    if bflix_choice.checks_output_size and bflix_choice.plan is not None:
+        conversion_outputs = steps[-1].output_paths
+        warning = output_size_warning(
+            context.tools, request.media_info, bflix_choice.plan, conversion_outputs
+        )
+        if warning:
+            result.warnings.append(warning)
     on_progress(1.0, "Done")
-    if request.output_settings.delete_source:
+    if request.output_settings.delete_source and bflix_choice.keep_source_reason:
+        result.source_kept_reason = bflix_choice.keep_source_reason
+        result.warnings.append(f"The source file was kept because {result.source_kept_reason}")
+    elif request.output_settings.delete_source:
         try:
             _delete_source(
                 request.media_info.path,

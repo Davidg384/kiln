@@ -14,6 +14,10 @@ from kiln.settings import EncodeSettings, OutputSettings
 _MIN_PROGRESS_FOR_ETA = 0.01
 
 
+def _with_outcome(status: str, outcome: str | None) -> str:
+    return f"{status} · {outcome}" if outcome else status
+
+
 def _progress_weight(item: QueueItem) -> float:
     if item.media_info and item.media_info.duration:
         return item.media_info.duration
@@ -128,16 +132,22 @@ class QueueController(QObject):
             if result.ffmpeg_error_output and result.ffmpeg_error_output != result.error:
                 self.log_message.emit(result.ffmpeg_error_output)
             return
+        if result.skipped_reason:
+            item.status, item.progress = QueueItemStatus.SKIPPED, 1.0
+            item.status_message = _with_outcome(result.skipped_reason, result.outcome)
+            self.log_message.emit(f"  ↷ {item.status_message}")
+            return
         item.status = QueueItemStatus.DONE
         item.progress = 1.0
         item.output_paths = result.output_paths
         item.output_size = result.output_size
         if result.source_deleted:
-            item.status_message = "Done · source deleted"
+            status = "Done · source deleted"
         elif result.source_kept_reason:
-            item.status_message = f"Done · source kept: {result.source_kept_reason}"
+            status = f"Done · source kept: {result.source_kept_reason}"
         else:
-            item.status_message = "Done"
+            status = "Done"
+        item.status_message = _with_outcome(status, result.outcome)
         for path in result.output_paths:
             self.log_message.emit(f"  ✔ {path}")
         self.log_message.emit(
@@ -163,14 +173,17 @@ class QueueController(QObject):
             text += f" · ETA {format_duration(remaining_seconds)}"
         self.overall_progress.emit(fraction, text)
 
+    def _count_processed(self, status: QueueItemStatus) -> int:
+        return sum(1 for item in self._processed_items if item.status is status)
+
     def _finish_queue(self) -> None:
-        done_count = sum(1 for item in self._processed_items if item.status is QueueItemStatus.DONE)
-        failed_count = sum(
-            1 for item in self._processed_items if item.status is QueueItemStatus.FAILED
-        )
+        done_count = self._count_processed(QueueItemStatus.DONE)
+        skipped_count = self._count_processed(QueueItemStatus.SKIPPED)
+        failed_count = self._count_processed(QueueItemStatus.FAILED)
         elapsed = format_duration(time.monotonic() - self._started_at)
+        skipped_note = f", {skipped_count} skipped" if skipped_count else ""
         self.log_message.emit(
-            f"Queue finished in {elapsed}: {done_count} done, {failed_count} failed"
+            f"Queue finished in {elapsed}: {done_count} done{skipped_note}, {failed_count} failed"
         )
         self.overall_progress.emit(0.0 if self._stop_requested else 1.0, "")
         self.running_changed.emit(False)

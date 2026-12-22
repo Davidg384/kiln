@@ -10,11 +10,11 @@ default.
 """
 
 import re
-import struct
 import xml.etree.ElementTree as ElementTree
 from dataclasses import dataclass
 from pathlib import Path
 
+from kiln.conversion.mp4_boxes import sidx_byte_range
 from kiln.conversion.plan import AudioPlan, ConversionPlan, SubtitlePlan
 
 MANIFEST_FILE_NAME = "manifest.mpd"
@@ -43,10 +43,6 @@ _MANIFEST_NAMESPACES = {
     "xsi": "http://www.w3.org/2001/XMLSchema-instance",
     "xlink": "http://www.w3.org/1999/xlink",
 }
-_BOX_HEADER = struct.Struct(">I4s")
-_LARGE_BOX_SIZE = struct.Struct(">Q")
-_BOX_SIZE_IS_64_BIT = 1
-_BOX_RUNS_TO_END_OF_FILE = 0
 
 
 @dataclass(frozen=True)
@@ -105,31 +101,6 @@ def generated_files(output_folder: Path) -> list[Path]:
         for path in output_folder.iterdir()
         if _GENERATED_FILE_NAME.fullmatch(path.name) and path.is_file()
     ]
-
-
-def sidx_byte_range(path: Path) -> tuple[int, int]:
-    """First and last byte of the top-level ``sidx`` box, found by reading box headers only."""
-    file_size = path.stat().st_size
-    with path.open("rb") as file:
-        offset = 0
-        while offset + _BOX_HEADER.size <= file_size:
-            file.seek(offset)
-            size, kind = _BOX_HEADER.unpack(file.read(_BOX_HEADER.size))
-            header_size = _BOX_HEADER.size
-            if size == _BOX_SIZE_IS_64_BIT:
-                large_size = file.read(_LARGE_BOX_SIZE.size)
-                if len(large_size) < _LARGE_BOX_SIZE.size:
-                    break
-                (size,) = _LARGE_BOX_SIZE.unpack(large_size)
-                header_size += _LARGE_BOX_SIZE.size
-            elif size == _BOX_RUNS_TO_END_OF_FILE:
-                size = file_size - offset
-            if size < header_size or offset + size > file_size:
-                raise ValueError(f"{path.name} has a damaged box at byte {offset}")
-            if kind == b"sidx":
-                return offset, offset + size - 1
-            offset += size
-    raise ValueError(f"{path.name} has no sidx box")
 
 
 def _qualified(tag: str) -> str:

@@ -102,6 +102,22 @@ def _scaled_dimensions(stream: StreamInfo, resolution: str) -> tuple[int, int, s
     return target_short_side, scaled_height, f"scale={target_short_side}:-2"
 
 
+def _reduced_frame_rate(stream: StreamInfo, frame_rate: str) -> float | None:
+    """The frame rate to cap ``stream`` at, or None when it is already at or below it."""
+    if frame_rate == "source":
+        return None
+    target_fps = float(frame_rate)
+    if stream.fps and stream.fps <= target_fps + _FRAME_RATE_TOLERANCE:
+        return None
+    return target_fps
+
+
+def changes_size_or_frame_rate(stream: StreamInfo, settings: EncodeSettings) -> bool:
+    """Whether encoding ``stream`` with ``settings`` would scale it down or cap its frame rate."""
+    _, _, scale_filter = _scaled_dimensions(stream, settings.resolution)
+    return scale_filter is not None or _reduced_frame_rate(stream, settings.frame_rate) is not None
+
+
 def _plan_video_copy(
     stream: StreamInfo,
     codec: VideoCodec,
@@ -155,11 +171,9 @@ def _plan_video(
     width, height, scale_filter = _scaled_dimensions(stream, settings.resolution)
     filters = [scale_filter] if scale_filter else []
     fps = stream.fps
-    if settings.frame_rate != "source":
-        target_fps = float(settings.frame_rate)
-        if not fps or fps > target_fps + _FRAME_RATE_TOLERANCE:
-            fps = target_fps
-            filters.append(f"fps={settings.frame_rate}")
+    if (target_fps := _reduced_frame_rate(stream, settings.frame_rate)) is not None:
+        fps = target_fps
+        filters.append(f"fps={settings.frame_rate}")
 
     keeps_10bit = settings.preserve_10bit and stream.is_10bit and encoder.pix_fmt_10bit
     return VideoPlan(
