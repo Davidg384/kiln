@@ -3,7 +3,7 @@
 from pathlib import Path
 
 from kiln.conversion.codecs import APPLE_CONTAINERS
-from kiln.conversion.dash import dash_muxer_args, keyframe_interval, subtitle_output_paths
+from kiln.conversion.dash import dash_muxer_args, keyframe_interval, subtitle_files
 from kiln.conversion.plan import AudioPlan, ConversionPlan, SubtitlePlan, VideoPlan
 from kiln.ffmpeg.probe import MediaInfo, StreamInfo
 
@@ -102,9 +102,10 @@ def _dash_output_args(plan: ConversionPlan, manifest_path: Path) -> list[str]:
     args += _audio_codec_args(plan.audio)
     # FFmpeg finds the segment folder by searching the manifest path for "/".
     args += ["-sn", *dash_muxer_args(plan), "-f", "dash", manifest_path.as_posix()]
-    subtitle_paths = subtitle_output_paths(plan, manifest_path)
-    for subtitle, subtitle_path in zip(plan.subtitles, subtitle_paths, strict=True):
-        args += ["-map", f"0:{subtitle.stream.index}", "-c:s", "webvtt", str(subtitle_path)]
+    for subtitle_file in subtitle_files(plan):
+        subtitle_path = manifest_path.parent / subtitle_file.name
+        args += ["-map", f"0:{subtitle_file.stream_index}", "-c:s", subtitle_file.codec]
+        args += [str(subtitle_path)]
     return args
 
 

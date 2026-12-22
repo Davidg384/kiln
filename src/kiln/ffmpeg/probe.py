@@ -31,6 +31,7 @@ class StreamInfo:
     sample_rate: int = 0
     is_attached_pic: bool = False
     is_default: bool = False
+    is_forced: bool = False
     rotation: int = 0
 
     @property
@@ -162,6 +163,7 @@ def _parse_stream(raw_stream: dict[str, Any]) -> StreamInfo:
         sample_rate=_to_int(raw_stream.get("sample_rate")) or 0,
         is_attached_pic=bool(disposition.get("attached_pic")),
         is_default=bool(disposition.get("default")),
+        is_forced=bool(disposition.get("forced")),
         rotation=_parse_rotation(raw_stream, tags),
     )
 

@@ -1,5 +1,6 @@
-"""Source clean-up after a job, with FFmpeg replaced by a stand-in that writes the outputs."""
+"""DASH jobs with FFmpeg replaced by a stand-in that writes the outputs."""
 
+import struct
 import threading
 from pathlib import Path
 
@@ -12,9 +13,18 @@ from kiln.jobs.job import JobContext, JobRequest, JobResult, run_job
 from kiln.settings import EncodeSettings, OutputSettings
 from tests.media_factories import audio_stream, make_media_info, subtitle_stream, video_stream
 
-VALID_MANIFEST = '<MPD xmlns="urn:mpeg:dash:schema:mpd:2011"><Period/></MPD>'
+VALID_MANIFEST = """<MPD xmlns="urn:mpeg:dash:schema:mpd:2011"><Period>
+<AdaptationSet id="0"><Representation id="0"><BaseURL>track-0.mp4</BaseURL>
+<SegmentList><Initialization range="0-1"/></SegmentList></Representation></AdaptationSet>
+</Period></MPD>"""
 MANIFEST_WITHOUT_PERIOD = '<MPD xmlns="urn:mpeg:dash:schema:mpd:2011"/>'
 TRUNCATED_MANIFEST = '<MPD xmlns="urn:mpeg:dash:schema:mpd:2011"><Period>'
+INDEXED_TRACK = b"".join(
+    struct.pack(">I4s", size, kind) + bytes(size - 8)
+    for kind, size in ((b"ftyp", 24), (b"moov", 100), (b"sidx", 44), (b"moof", 50))
+)
+UNINDEXED_TRACK = INDEXED_TRACK[:124]
+EARLIER_EXPORT = {"manifest.mpd": b"earlier", "track-0.mp4": b"earlier"}
 
 
 @pytest.fixture
@@ -24,13 +34,33 @@ def source(tmp_path: Path) -> Path:
     return path
 
 
+def _export_folder(source: Path) -> Path:
+    return source.parent / "film_converted"
+
+
+def _folder_contents(folder: Path) -> dict[str, bytes]:
+    return {
+        path.relative_to(folder).as_posix(): path.read_bytes()
+        for path in folder.rglob("*")
+        if path.is_file()
+    }
+
+
 def _run_dash_job(
-    monkeypatch: pytest.MonkeyPatch, source: Path, manifest: str, *, delete_source: bool = True
+    monkeypatch: pytest.MonkeyPatch,
+    source: Path,
+    manifest: str = VALID_MANIFEST,
+    track: bytes = INDEXED_TRACK,
+    *,
+    delete_source: bool = True,
 ) -> JobResult:
     def write_dash_outputs(args: list[str], *_: object) -> FFmpegRunResult:
-        output_folder = source.parent / "film_converted"
-        (output_folder / "manifest.mpd").write_text(manifest, encoding="utf-8")
-        (output_folder / "subtitle-2.eng.vtt").write_text("WEBVTT\n", encoding="utf-8")
+        ffmpeg_manifest = Path(args[args.index("dash") + 1])
+        assert ffmpeg_manifest.parent.name == ".kiln-partial"
+        assert ffmpeg_manifest.name != "manifest.mpd"
+        ffmpeg_manifest.write_text(manifest, encoding="utf-8")
+        (ffmpeg_manifest.parent / "track-0.mp4").write_bytes(track)
+        (ffmpeg_manifest.parent / "subtitle-2.eng.vtt").write_text("WEBVTT\n", encoding="utf-8")
         return FFmpegRunResult(returncode=0, cancelled=False, error_output="")
 
     monkeypatch.setattr(job, "run_ffmpeg", write_dash_outputs)
@@ -38,44 +68,67 @@ def _run_dash_job(
         media_info=make_media_info(
             video_stream(0), audio_stream(1), subtitle_stream(2), path=str(source)
         ),
-        encode_settings=EncodeSettings(container="dash", video_codec="vp9", use_gpu=False),
-        output_settings=OutputSettings(delete_source=delete_source, use_recycle_bin=False),
+        encode_settings=EncodeSettings(container="dash", video_codec="h264", use_gpu=False),
+        output_settings=OutputSettings(
+            delete_source=delete_source, use_recycle_bin=False, overwrite=True
+        ),
     )
     context = JobContext(FFmpegTools("ffmpeg", "ffprobe"))
     return run_job(request, context, lambda *_: None, threading.Event())
 
 
-@pytest.mark.parametrize("manifest", [MANIFEST_WITHOUT_PERIOD, TRUNCATED_MANIFEST])
-def test_source_is_kept_when_dash_finishing_fails(
-    monkeypatch: pytest.MonkeyPatch, source: Path, manifest: str
+@pytest.mark.parametrize(
+    ("manifest", "track"),
+    [
+        (MANIFEST_WITHOUT_PERIOD, INDEXED_TRACK),
+        (TRUNCATED_MANIFEST, INDEXED_TRACK),
+        (VALID_MANIFEST, UNINDEXED_TRACK),
+    ],
+    ids=["no period", "truncated manifest", "track without sidx"],
+)
+def test_job_fails_and_keeps_the_source_when_finishing_the_manifest_fails(
+    monkeypatch: pytest.MonkeyPatch, source: Path, manifest: str, track: bytes
 ) -> None:
-    result = _run_dash_job(monkeypatch, source, manifest)
+    result = _run_dash_job(monkeypatch, source, manifest, track)
 
-    assert result.succeeded, result.error
+    assert not result.succeeded
+    assert result.error is not None and "DASH manifest" in result.error
     assert source.read_bytes() == b"original video"
     assert not result.source_deleted
-    assert all(path.is_file() for path in result.output_paths)
-    assert result.source_kept_reason is not None
-    assert "DASH manifest" in result.source_kept_reason
-    assert result.source_kept_reason in result.warnings
-    assert any("source file was kept" in warning for warning in result.warnings)
+    assert not _export_folder(source).exists()
 
 
-def test_dash_finishing_failure_only_warns_when_not_deleting_the_source(
+def test_failed_finish_keeps_the_earlier_export(
     monkeypatch: pytest.MonkeyPatch, source: Path
 ) -> None:
-    result = _run_dash_job(monkeypatch, source, MANIFEST_WITHOUT_PERIOD, delete_source=False)
+    export_folder = _export_folder(source)
+    export_folder.mkdir()
+    for name, contents in EARLIER_EXPORT.items():
+        (export_folder / name).write_bytes(contents)
 
-    assert result.succeeded, result.error
+    result = _run_dash_job(monkeypatch, source, track=UNINDEXED_TRACK)
+
+    assert not result.succeeded
+    assert _folder_contents(export_folder) == EARLIER_EXPORT
     assert source.exists()
-    assert result.source_kept_reason is None
-    assert len(result.warnings) == 1 and "DASH manifest" in result.warnings[0]
 
 
-def test_source_is_deleted_when_dash_finishing_succeeds(
+def test_finished_export_replaces_the_earlier_one_and_deletes_the_source(
     monkeypatch: pytest.MonkeyPatch, source: Path
 ) -> None:
-    result = _run_dash_job(monkeypatch, source, VALID_MANIFEST)
+    export_folder = _export_folder(source)
+    export_folder.mkdir()
+    for name, contents in EARLIER_EXPORT.items():
+        (export_folder / name).write_bytes(contents)
+
+    result = _run_dash_job(monkeypatch, source)
 
     assert result.succeeded, result.error
     assert result.source_deleted and not source.exists()
+    contents = _folder_contents(export_folder)
+    assert sorted(contents) == ["manifest.mpd", "subtitle-2.eng.vtt", "track-0.mp4"]
+    assert b'indexRange="124-167"' in contents["manifest.mpd"]
+    assert result.output_paths == [
+        export_folder / "manifest.mpd",
+        export_folder / "subtitle-2.eng.vtt",
+    ]

@@ -1,5 +1,6 @@
 """Processing one queued file: track extraction, conversion and source clean-up."""
 
+import contextlib
 import dataclasses
 import functools
 import shutil
@@ -12,11 +13,12 @@ from send2trash import send2trash
 
 from kiln.conversion.arguments import build_conversion_args
 from kiln.conversion.dash import (
+    FFMPEG_MANIFEST_FILE_NAME,
     MANIFEST_FILE_NAME,
     WORKING_FOLDER_NAME,
     complete_manifest,
     generated_files,
-    subtitle_output_paths,
+    subtitle_files,
 )
 from kiln.conversion.plan import ConversionPlan, PlanError, plan_conversion
 from kiln.conversion.size_estimate import estimate_conversion_size, estimate_extraction_size
@@ -115,6 +117,7 @@ class _FFmpegStep:
     output_paths: list[Path]
     progress_weight: float
     output_folder: Path | None = None
+    output_folder_existed: bool = False
     working_folder: Path | None = None
     finish: Callable[[], str | None] | None = None  # Returns what went wrong, if anything.
 
@@ -180,7 +183,7 @@ def _complete_dash_manifest(manifest_path: Path, plan: ConversionPlan) -> str | 
     try:
         complete_manifest(manifest_path, plan)
     except (OSError, ValueError, SyntaxError) as exc:
-        return f"Could not add subtitles and track names to the DASH manifest: {exc}"
+        return f"Could not finish the DASH manifest: {exc}"
     return None
 
 
@@ -196,21 +199,21 @@ def _dash_conversion_step(
         request.output_settings.overwrite,
         protected_path=source,
     )
-    # An existing output is only replaced once the new one is complete.
-    working_folder = output_folder
-    if output_folder.exists():
-        working_folder = available_output_path(output_folder / WORKING_FOLDER_NAME, overwrite=False)
-    manifest_path = output_folder / MANIFEST_FILE_NAME
-    working_manifest_path = working_folder / MANIFEST_FILE_NAME
+    # FFmpeg writes into a working folder under another manifest name, so that a manifest.mpd
+    # only ever exists once the export is complete. It is moved into place last.
+    working_folder = available_output_path(output_folder / WORKING_FOLDER_NAME, overwrite=False)
+    working_manifest_path = working_folder / FFMPEG_MANIFEST_FILE_NAME
     args = build_conversion_args(
         context.tools.ffmpeg_path, request.media_info, plan, working_manifest_path
     )
+    subtitle_paths = [output_folder / subtitle_file.name for subtitle_file in subtitle_files(plan)]
     return _FFmpegStep(
         _encoding_label(plan),
         args,
-        [manifest_path, *subtitle_output_paths(plan, manifest_path)],
+        [output_folder / MANIFEST_FILE_NAME, *subtitle_paths],
         progress_weight,
         output_folder=output_folder,
+        output_folder_existed=output_folder.exists(),
         working_folder=working_folder,
         finish=functools.partial(_complete_dash_manifest, working_manifest_path, plan),
     )
@@ -227,9 +230,16 @@ def _plan_steps(request: JobRequest, context: JobContext, warnings: list[str]) -
     return steps
 
 
+def _remove_new_output_folder(step: _FFmpegStep) -> None:
+    if step.output_folder is not None and not step.output_folder_existed:
+        with contextlib.suppress(OSError):
+            step.output_folder.rmdir()
+
+
 def _delete_partial_outputs(step: _FFmpegStep) -> None:
     if step.working_folder is not None:
         shutil.rmtree(step.working_folder, ignore_errors=True)
+        _remove_new_output_folder(step)
         return
     for path in step.output_paths:
         path.unlink(missing_ok=True)
@@ -238,10 +248,17 @@ def _delete_partial_outputs(step: _FFmpegStep) -> None:
 def _publish_working_folder(step: _FFmpegStep) -> None:
     if step.working_folder is None or step.output_folder is None:
         return
-    if step.working_folder != step.output_folder:
+    try:
         replace_output_files(
-            step.working_folder, step.output_folder, generated_files(step.output_folder)
+            step.working_folder,
+            step.output_folder,
+            generated_files(step.output_folder),
+            completion_file=step.working_folder / FFMPEG_MANIFEST_FILE_NAME,
+            completion_name=MANIFEST_FILE_NAME,
         )
+    except OSError:
+        _remove_new_output_folder(step)
+        raise
 
 
 def _size_on_disk(step: _FFmpegStep) -> int:
@@ -286,7 +303,6 @@ def run_job(
 
     duration = request.media_info.duration
     completed_weight = 0.0
-    finish_problems: list[str] = []
     for step in steps:
         for path in step.output_paths:
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -315,8 +331,9 @@ def run_job(
             result.ffmpeg_error_output = run_result.error_output
             return result
         if step.finish is not None and (problem := step.finish()):
-            result.warnings.append(problem)
-            finish_problems.append(problem)
+            _delete_partial_outputs(step)
+            result.error = problem
+            return result
         try:
             _publish_working_folder(step)
         except OSError as exc:
@@ -327,10 +344,7 @@ def run_job(
         completed_weight += step.progress_weight
 
     on_progress(1.0, "Done")
-    if request.output_settings.delete_source and finish_problems:
-        result.source_kept_reason = "; ".join(finish_problems)
-        result.warnings.append("The source file was kept because the output is incomplete")
-    elif request.output_settings.delete_source:
+    if request.output_settings.delete_source:
         try:
             _delete_source(
                 request.media_info.path,

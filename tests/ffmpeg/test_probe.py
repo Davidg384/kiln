@@ -50,3 +50,25 @@ def test_video_bit_rate_derived_from_total() -> None:
     }
     media_info = parse_probe_output(Path("x.mp4"), 1000, probe_data)
     assert media_info.video_bit_rate() == 4_000_000
+
+
+def test_forced_subtitles_are_flagged() -> None:
+    probe_data = {
+        "streams": [
+            {"index": 0, "codec_type": "video", "codec_name": "h264"},
+            {
+                "index": 1,
+                "codec_type": "subtitle",
+                "codec_name": "ass",
+                "disposition": {"forced": 1},
+            },
+            {
+                "index": 2,
+                "codec_type": "subtitle",
+                "codec_name": "ass",
+                "disposition": {"forced": 0},
+            },
+        ],
+    }
+    subtitles = parse_probe_output(Path("x.mkv"), 1000, probe_data).subtitle_streams
+    assert [stream.is_forced for stream in subtitles] == [True, False]

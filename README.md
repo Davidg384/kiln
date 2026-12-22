@@ -19,10 +19,10 @@ uses FFmpeg for the encoding and PySide6 (Qt) for the interface.
   ProRes, MPEG-4 Part 2 (Xvid), or copying the stream unchanged.
 - **Containers**: MP4, MKV, WebM, MOV, M4V and AVI, plus DASH streams for web
   players. Only codecs the container can hold are offered.
-- **DASH streaming output** for web players such as dash.js and react-player.
-  Video is AV1 or VP9 and audio is Opus, in WebM segments. Each audio language
-  becomes its own selectable track, and text subtitles become WebVTT files
-  listed in the manifest. See [Playing DASH output in a web page](#playing-dash-output-in-a-web-page).
+- **DASH export** for web players such as dash.js and react-player. Video is
+  AV1 or H.264 and audio is AAC, with one MP4 file per track. Each audio
+  language becomes its own selectable track, and text subtitles become WebVTT
+  files listed in the manifest. See [Playing DASH output in a web page](#playing-dash-output-in-a-web-page).
 - **Compression slider** from "visually lossless" to "smallest file". It maps
   onto each encoder's CRF/CQ range, or onto the profile for ProRes. A separate
   speed slider picks the encoder preset.
@@ -43,26 +43,44 @@ uses FFmpeg for the encoding and PySide6 (Qt) for the interface.
 - **Subtitles** are kept when the container allows. They are converted to
   mov_text for MP4/MOV and to WebVTT for WebM and DASH.
 - **Delete sources after success**, to the Recycle Bin by default. A source is
-  only removed when every output was written and, for DASH, the manifest was
-  completed with its subtitles and track names.
+  only removed when every output was written. A DASH export whose manifest
+  can't be finished counts as failed.
 
 Settings are saved to `%APPDATA%\Kiln\settings.json`.
 
 ## Playing DASH output in a web page
 
-Choose **DASH stream (WebM)** as the container. Each video becomes a folder
+Choose **DASH export (MP4)** as the container. Each video becomes a folder
 named like the source (plus the file name suffix) that holds:
 
 - `manifest.mpd`, which the player loads
-- `init-stream*.webm` and `chunk-stream*.webm`, about 4 seconds each
-- `subtitle-<track>.<language>.vtt` for each text subtitle track
+- `track-0.mp4` with the video, and `track-1.mp4`, `track-2.mp4`, … with one
+  audio track each. Each is a single fragmented MP4 file with an index (`sidx`)
+  at the front.
+- `subtitle-<track>.<language>.vtt` for each text subtitle track, where
+  `<track>` is the stream number in the source and `<language>` its language
+  tag or `und`
+- `subtitle-<track>.<language>.ass` as well, for ASS and SSA subtitles: the
+  original styled subtitles, which the manifest doesn't list
 
-When overwriting is on, an existing output is replaced only after the new encode
-finishes. Files with the names above are replaced or removed, and anything else
-in the folder is left alone.
+The manifest points each track at its file's index (`SegmentBase`), not at a
+list of segments. FFmpeg's own manifest says every segment is exactly 4 seconds
+long, which is wrong for copied video, whose keyframes can be anywhere, and
+makes dash.js stall when seeking. Copied video keeps its own keyframes;
+encoded video gets one every 4 seconds.
+
+Kiln writes the export in a `.kiln-partial` folder inside the output folder and
+moves `manifest.mpd` into place last, so a folder with a manifest always holds
+a complete export. If the manifest can't be finished, the job fails and the
+source and any earlier export are kept. When overwriting is on, an existing
+export is replaced only after the new one is complete. Files with the names
+above, and those of Kiln's older WebM exports (`init-stream*.webm`,
+`chunk-stream*.webm`), are replaced or removed, and anything else in the folder
+is left alone.
 
 The manifest marks the source's default audio track as the main one and keeps
-track titles as labels, so players can show names like "English 5.1". Image
+track titles as labels, so players can show names like "English 5.1". Forced
+subtitles get the `forced-subtitle` role. Image
 subtitles (such as Blu-ray PGS) can't be converted to WebVTT and are left out
 with a warning.
 
@@ -92,9 +110,12 @@ dash.js:
 Its docs don't describe how to reach the dash.js player to switch audio
 tracks, so check that against the react-player version you use.
 
-Tested with dash.js 5.3 in Chrome. Firefox also plays AV1 and Opus in WebM.
-Safari's support for AV1 and WebM depends on the device, so test there if it
-matters to you.
+Tested with dash.js 5.3.0 in Chrome 159, with copied H.264 video whose
+keyframes are 10.4 seconds apart and with encoded AV1: seeking, switching audio
+and subtitles all work, and picture and sound stay in sync to the end. Browsers
+built without proprietary codecs, such as open-source Chromium, can't decode
+AAC. Safari's AV1 support depends on the device, so test there if it matters to
+you.
 
 ## Requirements
 
@@ -167,7 +188,7 @@ Everything outside `gui/` is Qt-free.
 | `conversion/codecs.py` | Encoders, codecs, containers and what they accept |
 | `conversion/plan.py` | Decides streams, encoders and filters for one file |
 | `conversion/arguments.py` | Turns a conversion plan into FFmpeg arguments |
-| `conversion/dash.py` | DASH muxer arguments, WebVTT subtitle files and manifest track details |
+| `conversion/dash.py` | DASH muxer arguments, subtitle files, the `sidx` reader and the finished manifest |
 | `conversion/track_extraction.py` | Names and FFmpeg arguments for MKV track extraction |
 | `conversion/size_estimate.py` | Output-size estimates |
 | `files/video_scanner.py` | Finding video files in a folder |
