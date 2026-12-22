@@ -141,6 +141,12 @@ version as the Ruff in your virtual environment.
 `tests/jobs/test_job_integration.py` runs real FFmpeg jobs and is skipped when
 FFmpeg isn't installed.
 
+`tests/gui/` opens the real window without a display, using Qt's `offscreen`
+platform.
+
+GitHub Actions runs the tests and the pre-commit checks on every pull request
+and on every push to `main` (`.github/workflows/ci.yml`).
+
 ### Layout
 
 The package lives in `src/kiln/`, and `tests/` mirrors its sub-packages.
