@@ -3,6 +3,7 @@
 import dataclasses
 import struct
 import threading
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -13,6 +14,8 @@ from kiln.ffmpeg.probe import MediaInfo, StreamInfo
 from kiln.ffmpeg.process import FFmpegRunResult
 from kiln.jobs import bflix_job, job
 from kiln.jobs.job import JobContext, JobRequest, JobResult, run_job
+from kiln.jobs.subtitle_ocr import SubtitleOcrError
+from kiln.ocr.tools import OcrTools
 from kiln.settings import EncodeSettings, OutputSettings
 from tests.media_factories import audio_stream, make_media_info, subtitle_stream, video_stream
 
@@ -70,15 +73,22 @@ def _source(tmp_path: Path, name: str, contents: bytes = b"original video") -> P
     return path
 
 
-def _run(media_info: MediaInfo, *, delete_source: bool = True, **settings: object) -> JobResult:
+def _run(
+    media_info: MediaInfo,
+    *,
+    delete_source: bool = True,
+    ocr_tools: OcrTools | None = None,
+    on_progress: Callable[[float, str], None] = lambda *_: None,
+    **settings: object,
+) -> JobResult:
     encode_settings = dataclasses.replace(EncodeSettings(bflix=True, use_gpu=False), **settings)
     request = JobRequest(
         media_info=media_info,
         encode_settings=encode_settings,
         output_settings=OutputSettings(delete_source=delete_source, use_recycle_bin=False),
     )
-    context = JobContext(FFmpegTools("ffmpeg", "ffprobe"))
-    return run_job(request, context, lambda *_: None, threading.Event())
+    context = JobContext(FFmpegTools("ffmpeg", "ffprobe"), ocr_tools=ocr_tools)
+    return run_job(request, context, on_progress, threading.Event())
 
 
 def _media_info(source: Path, *streams: StreamInfo) -> MediaInfo:
@@ -207,3 +217,122 @@ def test_cancelling_the_size_check_cancels_the_job(
 
     assert result.cancelled and tools.commands == []
     assert source.exists()
+
+
+OCR_TOOLS = OcrTools("seconv", "tesseract", frozenset({"eng"}))
+OCR_TEXT = "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nRead with OCR\n"
+
+
+class FakeOcr:
+    """Stands in for seconv: writes a WebVTT file per track, fails or is cancelled."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, outcome: str = "read") -> None:
+        self.folder: Path | None = None
+        self.streams: list[int] = []
+        self._outcome = outcome
+        monkeypatch.setattr(bflix_job, "read_image_subtitles", self._read)
+
+    def _read(
+        self,
+        _tools: object,
+        _ocr_tools: object,
+        _media_info: object,
+        streams: list[StreamInfo],
+        folder: Path,
+        on_progress: Callable[[float], None],
+        _cancel_event: object,
+    ) -> dict[int, Path] | None:
+        self.folder = folder
+        self.streams = [stream.index for stream in streams]
+        on_progress(0.5)
+        if self._outcome == "cancel":
+            return None
+        if self._outcome == "fail":
+            raise SubtitleOcrError("Could not read subtitle #2 eng with OCR: no text found")
+        text_files = {}
+        for stream in streams:
+            text_files[stream.index] = folder / f"subtitle-{stream.index}.vtt"
+            text_files[stream.index].write_text(OCR_TEXT, encoding="utf-8")
+        return text_files
+
+
+def _episode_with_pgs(tmp_path: Path) -> MediaInfo:
+    source = _source(tmp_path, "episode.mkv")
+    return _media_info(source, video_stream(0), _aac(), subtitle_stream(2, "hdmv_pgs_subtitle"))
+
+
+def test_image_subtitles_are_read_with_ocr_into_the_dash_export(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    tools = FakeTools(monkeypatch, SMALL_SAVING)
+    ocr = FakeOcr(monkeypatch)
+    labels: list[str] = []
+    media_info = _episode_with_pgs(tmp_path)
+    result = _run(
+        media_info, ocr_tools=OCR_TOOLS, on_progress=lambda _f, label: labels.append(label)
+    )
+
+    assert result.succeeded, result.error
+    export = tmp_path / "episode"
+    assert (export / "subtitle-2.eng.vtt").read_text(encoding="utf-8") == OCR_TEXT
+    assert "subtitle-2.eng.vtt" in (export / "manifest.mpd").read_text(encoding="utf-8")
+    assert ocr.streams == [2] and "Reading subtitles (OCR)" in labels
+    (command,) = tools.commands
+    assert "0:2" not in command
+    assert media_info.path.exists() and not result.source_deleted
+    assert result.source_kept_reason == "subtitles were read with OCR, which can misread text"
+    assert ocr.folder is not None and not ocr.folder.exists()
+
+
+def test_without_ocr_tools_image_subtitles_still_skip_the_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    FakeTools(monkeypatch, SMALL_SAVING)
+    ocr = FakeOcr(monkeypatch)
+    result = _run(_episode_with_pgs(tmp_path))
+    assert result.skipped_reason == "Skipped: only image subtitles"
+    assert ocr.folder is None
+
+
+def test_a_track_ocr_cannot_read_fails_the_job_and_keeps_the_source(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    tools = FakeTools(monkeypatch, SMALL_SAVING)
+    ocr = FakeOcr(monkeypatch, "fail")
+    media_info = _episode_with_pgs(tmp_path)
+    result = _run(media_info, ocr_tools=OCR_TOOLS)
+
+    assert result.error == "Could not read subtitle #2 eng with OCR: no text found"
+    assert tools.commands == [] and media_info.path.exists()
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["episode.mkv"]
+    assert ocr.folder is not None and not ocr.folder.exists()
+
+
+def test_cancelling_ocr_cancels_the_job(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    tools = FakeTools(monkeypatch, SMALL_SAVING)
+    ocr = FakeOcr(monkeypatch, "cancel")
+    result = _run(_episode_with_pgs(tmp_path), ocr_tools=OCR_TOOLS)
+
+    assert result.cancelled and tools.commands == []
+    assert ocr.folder is not None and not ocr.folder.exists()
+
+
+def test_left_out_tracks_and_ocr_are_both_reasons_to_keep_the_source(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    FakeTools(monkeypatch, SMALL_SAVING)
+    FakeOcr(monkeypatch)
+    source = _source(tmp_path, "episode.mkv")
+    media_info = _media_info(
+        source,
+        video_stream(0),
+        _aac(),
+        subtitle_stream(2, "hdmv_pgs_subtitle"),
+        subtitle_stream(3, "dvb_subtitle"),
+    )
+    result = _run(media_info, ocr_tools=OCR_TOOLS)
+
+    assert result.succeeded, result.error
+    assert result.source_kept_reason == (
+        "some tracks were left out and subtitles were read with OCR, which can misread text"
+    )

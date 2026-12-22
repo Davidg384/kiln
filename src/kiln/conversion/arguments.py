@@ -105,6 +105,8 @@ def _dash_output_args(plan: ConversionPlan, manifest_path: Path) -> list[str]:
     # FFmpeg finds the segment folder by searching the manifest path for "/".
     args += ["-sn", *dash_muxer_args(plan), "-f", "dash", manifest_path.as_posix()]
     for subtitle_file in subtitle_files(plan):
+        if subtitle_file.text_file is not None:
+            continue
         subtitle_path = manifest_path.parent / subtitle_file.name
         args += ["-map", f"0:{subtitle_file.stream_index}", "-c:s", subtitle_file.codec]
         args += [str(subtitle_path)]

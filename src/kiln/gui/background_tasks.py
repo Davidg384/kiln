@@ -9,6 +9,7 @@ from kiln.ffmpeg.executables import FFmpegTools, list_compiled_encoders
 from kiln.ffmpeg.gpu import detect_nvidia_gpu
 from kiln.ffmpeg.probe import ProbeError, probe_media_file
 from kiln.jobs.job import JobContext, JobRequest, JobResult, run_job
+from kiln.ocr.tools import locate_ocr_tools
 
 
 class ProbeSignals(QObject):
@@ -49,6 +50,22 @@ class EncoderDetectionTask(QRunnable):
         compiled_encoders = list_compiled_encoders(ffmpeg_path) if ffmpeg_path else frozenset()
         gpu_info = detect_nvidia_gpu(ffmpeg_path, compiled_encoders)
         self.signals.finished.emit(gpu_info, compiled_encoders)
+
+
+class OcrDetectionSignals(QObject):
+    finished = Signal(object)
+
+
+class OcrDetectionTask(QRunnable):
+    """Finds seconv and Tesseract and lists Tesseract's languages."""
+
+    def __init__(self, custom_directory: str) -> None:
+        super().__init__()
+        self.signals = OcrDetectionSignals()
+        self._custom_directory = custom_directory
+
+    def run(self) -> None:
+        self.signals.finished.emit(locate_ocr_tools(self._custom_directory))
 
 
 class JobSignals(QObject):

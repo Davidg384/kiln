@@ -15,6 +15,8 @@ from kiln.ffmpeg.executables import FFmpegTools, locate_ffmpeg
 from kiln.ffmpeg.probe import MediaInfo
 from kiln.gui import main_window
 from kiln.gui.main_window import MainWindow
+from kiln.gui.queue.model import QueueColumn
+from kiln.gui.widgets.settings_panel import SettingsPanel
 from kiln.gui.widgets.track_selection_dialog import TrackSelectionDialog
 from kiln.jobs.queue_item import QueueItemStatus
 from kiln.settings import AppSettings, EncodeSettings, load_settings
@@ -71,10 +73,36 @@ def test_main_window_opens_and_saves_settings_on_close(
     assert load_settings().encode.compression == 73
 
 
+def test_sources_are_kept_unless_another_choice_is_made(
+    qt_application: QApplication,
+) -> None:
+    panel = SettingsPanel(AppSettings())
+    combo = panel.source_action_combo
+    assert combo.currentData() == "keep" and combo.isEnabled()
+    assert not panel.output_settings().delete_source
+
+    choices = {}
+    for index in range(combo.count()):
+        combo.setCurrentIndex(index)
+        output = panel.output_settings()
+        choices[combo.currentData()] = (output.delete_source, output.use_recycle_bin)
+        reloaded = SettingsPanel(AppSettings(output=output))
+        assert reloaded.source_action_combo.currentData() == combo.currentData()
+    assert choices == {"keep": (False, True), "recycle": (True, True), "delete": (True, False)}
+
+
 @pytest.mark.skipif(INSTALLED_TOOLS is None, reason="FFmpeg is not installed")
 def test_queue_converts_an_added_file(
-    open_window: Callable[[FFmpegTools], MainWindow], tmp_path: Path
+    open_window: Callable[[FFmpegTools], MainWindow],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    revealed: list[tuple[Path, bool]] = []
+    monkeypatch.setattr(
+        main_window,
+        "reveal_in_file_manager",
+        lambda path, select=True: revealed.append((path, select)),
+    )
     assert INSTALLED_TOOLS is not None
     source = tmp_path / "sample.mkv"
     subprocess.run(
@@ -92,6 +120,15 @@ def test_queue_converts_an_added_file(
     (item,) = window.queue_model.items
     _wait_until(lambda: item.status is not QueueItemStatus.PROBING, "ffprobe")
     assert item.status is QueueItemStatus.READY, item.status_message
+    model = window.queue_model
+    time_column = model.index(0, QueueColumn.TIME_ESTIMATE)
+    assert model.data(time_column).startswith("≈ ")
+    assert "25 fps" in model.data(model.index(0, QueueColumn.VIDEO))
+    assert window.queue_panel.time_tile.value.startswith("≈ ")
+
+    window.queue_panel.table.selectRow(0)
+    window.queue_panel.open_folder_button.click()
+    assert revealed == [(tmp_path, False)]
 
     window.start_button.click()
     assert window.queue_controller.is_running
@@ -99,6 +136,12 @@ def test_queue_converts_an_added_file(
     assert item.status is QueueItemStatus.DONE, window.log_view.toPlainText()
     assert (tmp_path / "sample_converted.mp4").stat().st_size > 0
     assert window.start_button.isEnabled()
+    assert model.data(time_column) == "—"
+    assert window.queue_panel.time_tile.value == "—"
+
+    window.queue_panel.table.selectRow(0)
+    window.queue_panel.open_folder_button.click()
+    assert revealed[-1] == (tmp_path / "sample_converted.mp4", True)
 
 
 def test_track_dialog_returns_the_checked_tracks(

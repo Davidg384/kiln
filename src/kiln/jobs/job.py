@@ -5,6 +5,7 @@ import dataclasses
 import functools
 import shutil
 import threading
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -21,8 +22,15 @@ from kiln.conversion.dash import (
     generated_files,
     subtitle_files,
 )
-from kiln.conversion.plan import ConversionPlan, PlanError, plan_conversion
+from kiln.conversion.plan import ConversionPlan, PlanError, VideoPlan, plan_conversion
 from kiln.conversion.size_estimate import estimate_conversion_size, estimate_extraction_size
+from kiln.conversion.time_estimate import (
+    EncodeSpeeds,
+    copy_seconds,
+    encode_seconds,
+    estimate_conversion_seconds,
+    output_pixels,
+)
 from kiln.conversion.track_extraction import (
     TrackOutput,
     build_extraction_args,
@@ -41,10 +49,13 @@ from kiln.files.output_paths import (
 )
 from kiln.files.output_replacement import replace_output_files
 from kiln.jobs.bflix_job import BflixChoice, choose_bflix_conversion, output_size_warning
-from kiln.jobs.size_check import SizeCheckError
+from kiln.jobs.size_check import SizeCheckError, sampled_seconds
+from kiln.jobs.subtitle_ocr import SubtitleOcrError
+from kiln.ocr.tools import OcrTools
 from kiln.settings import EncodeSettings, OutputSettings
 
 _EXTRACTION_PROGRESS_WEIGHT = 0.15
+_OCR_SPEED = 40.0  # Seconds of video seconv reads per second, per subtitle track.
 
 ProgressCallback = Callable[[float, str], None]
 
@@ -54,6 +65,12 @@ class JobContext:
     tools: FFmpegTools
     gpu_encoders: frozenset[str] = frozenset()
     available_encoders: frozenset[str] | None = None
+    ocr_tools: OcrTools | None = None
+    encode_speeds: EncodeSpeeds = field(default_factory=EncodeSpeeds)
+
+    @property
+    def ocr_languages(self) -> frozenset[str] | None:
+        return self.ocr_tools.languages if self.ocr_tools else None
 
 
 @dataclass(frozen=True)
@@ -95,7 +112,7 @@ class JobRequest:
     def plan_conversion(self, context: JobContext) -> ConversionPlan:
         """The conversion to run. For Bflix, the one before the size check decides."""
         if self.encode_settings.bflix:
-            decision = decide(self.media_info, self.encode_settings)
+            decision = decide(self.media_info, self.encode_settings, context.ocr_languages)
             return plan_bflix_conversion(
                 self.media_info,
                 self.encode_settings,
@@ -113,10 +130,19 @@ class JobRequest:
 
 
 @dataclass(frozen=True)
-class SizeEstimate:
+class JobEstimate:
     size: int | None
     error: str | None = None
     warnings: tuple[str, ...] = ()
+    seconds: float | None = None
+    seconds_measured: bool = False  # Whether the time rests on encodes timed on this computer.
+
+
+@dataclass(frozen=True)
+class EncodeMeasurement:
+    video: VideoPlan
+    pixels: float
+    seconds: float
 
 
 @dataclass
@@ -131,6 +157,7 @@ class JobResult:
     output_size: int = 0
     skipped_reason: str | None = None
     outcome: str | None = None
+    encode_measurement: EncodeMeasurement | None = None
 
     @property
     def succeeded(self) -> bool:
@@ -147,25 +174,59 @@ class _FFmpegStep:
     output_folder_existed: bool = False
     working_folder: Path | None = None
     finish: Callable[[], str | None] | None = None  # Returns what went wrong, if anything.
+    encoded_video: VideoPlan | None = None
 
 
-def estimate_job(request: JobRequest, context: JobContext) -> SizeEstimate:
+def _bflix_extra_seconds(request: JobRequest, context: JobContext) -> float:
+    """Time for the size check and OCR, which run before a Bflix conversion."""
+    media_info = request.media_info
+    decision = decide(media_info, request.encode_settings, context.ocr_languages)
+    seconds = len(decision.ocr_subtitles) * media_info.duration / _OCR_SPEED
+    if decision.video is VideoAction.CHECK_SIZE and media_info.duration:
+        encoding_plan = plan_bflix_conversion(
+            media_info,
+            request.encode_settings,
+            decision,
+            True,
+            context.gpu_encoders,
+            context.available_encoders,
+        )
+        if encoding_plan.video is not None and encoding_plan.video.encoder is not None:
+            checked = sampled_seconds(media_info.duration)
+            seconds += encode_seconds(encoding_plan.video, checked, context.encode_speeds)
+    return seconds
+
+
+def estimate_job(request: JobRequest, context: JobContext) -> JobEstimate:
     total_size = 0
+    total_seconds = 0.0
+    measured = True
     warnings: tuple[str, ...] = ()
+    media_info = request.media_info
     if request.extracts_tracks:
-        total_size += estimate_extraction_size(request.media_info, request.extraction_streams())
+        total_size += estimate_extraction_size(media_info, request.extraction_streams())
+        total_seconds += copy_seconds(media_info.file_size)
     if request.uses_bflix and (
-        skip_reason := decide(request.media_info, request.encode_settings).skip_reason
+        skip_reason := decide(
+            media_info, request.encode_settings, context.ocr_languages
+        ).skip_reason
     ):
-        return SizeEstimate(None, skip_reason)
+        return JobEstimate(None, skip_reason)
     if request.converts:
         try:
             plan = request.plan_conversion(context)
+            if request.uses_bflix:
+                total_seconds += _bflix_extra_seconds(request, context)
         except PlanError as exc:
-            return SizeEstimate(None, str(exc))
-        total_size += estimate_conversion_size(request.media_info, plan)
+            return JobEstimate(None, str(exc))
+        total_size += estimate_conversion_size(media_info, plan)
+        total_seconds += estimate_conversion_seconds(
+            plan, media_info.duration, media_info.file_size, context.encode_speeds
+        )
+        if plan.video is not None and plan.video.encoder is not None:
+            measured = context.encode_speeds.is_measured(plan.video)
         warnings = tuple(plan.warnings)
-    return SizeEstimate(total_size, None, warnings)
+    return JobEstimate(total_size, None, warnings, total_seconds, measured)
 
 
 def _extraction_step(
@@ -201,7 +262,17 @@ def _conversion_step(
         output_path, request.output_settings.overwrite, protected_path=source
     )
     args = build_conversion_args(context.tools.ffmpeg_path, request.media_info, plan, output_path)
-    return _FFmpegStep(_encoding_label(plan), args, [output_path], progress_weight)
+    return _FFmpegStep(
+        _encoding_label(plan),
+        args,
+        [output_path],
+        progress_weight,
+        encoded_video=_encoded_video(plan),
+    )
+
+
+def _encoded_video(plan: ConversionPlan) -> VideoPlan | None:
+    return plan.video if plan.video is not None and plan.video.encoder is not None else None
 
 
 def _encoding_label(plan: ConversionPlan) -> str:
@@ -210,6 +281,9 @@ def _encoding_label(plan: ConversionPlan) -> str:
 
 def _complete_dash_manifest(manifest_path: Path, plan: ConversionPlan) -> str | None:
     try:
+        for subtitle_file in subtitle_files(plan):
+            if subtitle_file.text_file is not None:
+                shutil.copyfile(subtitle_file.text_file, manifest_path.parent / subtitle_file.name)
         complete_manifest(manifest_path, plan)
     except (OSError, ValueError, SyntaxError) as exc:
         return f"Could not finish the DASH manifest: {exc}"
@@ -245,6 +319,7 @@ def _dash_conversion_step(
         output_folder_existed=output_folder.exists(),
         working_folder=working_folder,
         finish=functools.partial(_complete_dash_manifest, working_manifest_path, plan),
+        encoded_video=_encoded_video(plan),
     )
 
 
@@ -317,11 +392,6 @@ def _delete_source(source: Path, output_paths: list[Path], use_recycle_bin: bool
         source.unlink()
 
 
-def _last_error_line(error_output: str, returncode: int) -> str:
-    lines = [line for line in error_output.splitlines() if line.strip()]
-    return lines[-1] if lines else f"FFmpeg exited with code {returncode}"
-
-
 def _choose_bflix_conversion(
     request: JobRequest,
     context: JobContext,
@@ -339,8 +409,9 @@ def _choose_bflix_conversion(
             context.available_encoders,
             on_progress,
             cancel_event,
+            context.ocr_tools,
         )
-    except (PlanError, SizeCheckError) as exc:
+    except (PlanError, SizeCheckError, SubtitleOcrError) as exc:
         result.error = str(exc)
         return None
     result.outcome = choice.outcome
@@ -365,6 +436,22 @@ def run_job(
             return result
         bflix_choice = choice
     try:
+        _run_steps(request, context, on_progress, cancel_event, bflix_choice, result)
+    finally:
+        if bflix_choice.ocr_folder is not None:
+            shutil.rmtree(bflix_choice.ocr_folder, ignore_errors=True)
+    return result
+
+
+def _run_steps(
+    request: JobRequest,
+    context: JobContext,
+    on_progress: ProgressCallback,
+    cancel_event: threading.Event,
+    bflix_choice: BflixChoice,
+    result: JobResult,
+) -> None:
+    try:
         steps = _plan_steps(
             request,
             context,
@@ -374,10 +461,10 @@ def run_job(
         )
     except PlanError as exc:
         result.error = str(exc)
-        return result
+        return
     if not steps:
         result.error = "No tracks selected to extract"
-        return result
+        return
 
     duration = request.media_info.duration
     completed_weight = bflix_choice.progress_used
@@ -393,30 +480,38 @@ def run_job(
             weight_before_step: float = completed_weight,
         ) -> None:
             step_fraction = min(1.0, progress.seconds / duration) if duration else 0.0
+            fps_text = f" · {progress.fps:.0f} fps" if progress.fps else ""
             speed_text = f" · {progress.speed:.2f}×" if progress.speed else ""
             on_progress(
                 weight_before_step + step.progress_weight * step_fraction,
-                f"{step.label}{speed_text}",
+                f"{step.label}{fps_text}{speed_text}",
             )
 
         on_progress(completed_weight, step.label)
+        step_started_at = time.monotonic()
         run_result = run_ffmpeg(step.args, report_step_progress, cancel_event)
         if not run_result.succeeded:
             _delete_partial_outputs(step)
             result.cancelled = run_result.cancelled
             if not run_result.cancelled:
-                result.error = _last_error_line(run_result.error_output, run_result.returncode)
+                result.error = run_result.last_error_line()
             result.ffmpeg_error_output = run_result.error_output
-            return result
+            return
+        if step.encoded_video is not None and duration:
+            result.encode_measurement = EncodeMeasurement(
+                step.encoded_video,
+                output_pixels(step.encoded_video, duration),
+                time.monotonic() - step_started_at,
+            )
         if step.finish is not None and (problem := step.finish()):
             _delete_partial_outputs(step)
             result.error = problem
-            return result
+            return
         try:
             _publish_working_folder(step)
         except OSError as exc:
             result.error = f"Could not replace the previous output: {exc}"
-            return result
+            return
         result.output_paths.extend(step.output_paths)
         result.output_size += _size_on_disk(step)
         completed_weight += step.progress_weight
@@ -442,4 +537,3 @@ def run_job(
             result.source_deleted = True
         except OSError as exc:
             result.warnings.append(f"Could not delete the source file: {exc}")
-    return result
