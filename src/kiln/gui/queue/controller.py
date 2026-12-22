@@ -132,7 +132,12 @@ class QueueController(QObject):
         item.progress = 1.0
         item.output_paths = result.output_paths
         item.output_size = result.output_size
-        item.status_message = "Done · source deleted" if result.source_deleted else "Done"
+        if result.source_deleted:
+            item.status_message = "Done · source deleted"
+        elif result.source_kept_reason:
+            item.status_message = f"Done · source kept: {result.source_kept_reason}"
+        else:
+            item.status_message = "Done"
         for path in result.output_paths:
             self.log_message.emit(f"  ✔ {path}")
         self.log_message.emit(

@@ -43,7 +43,8 @@ uses FFmpeg for the encoding and PySide6 (Qt) for the interface.
 - **Subtitles** are kept when the container allows. They are converted to
   mov_text for MP4/MOV and to WebVTT for WebM and DASH.
 - **Delete sources after success**, to the Recycle Bin by default. A source is
-  only removed when every output was written.
+  only removed when every output was written and, for DASH, the manifest was
+  completed with its subtitles and track names.
 
 Settings are saved to `%APPDATA%\Kiln\settings.json`.
 
