@@ -1,3 +1,4 @@
+import dataclasses
 import struct
 import xml.etree.ElementTree as ElementTree
 from pathlib import Path
@@ -7,12 +8,13 @@ import pytest
 from kiln.conversion.arguments import build_conversion_args
 from kiln.conversion.codecs import compatible_audio_codecs, compatible_video_codecs
 from kiln.conversion.dash import (
+    SubtitleFile,
     complete_manifest,
     generated_files,
     keyframe_interval,
     subtitle_files,
 )
-from kiln.conversion.plan import ConversionPlan, plan_conversion
+from kiln.conversion.plan import ConversionPlan, SubtitlePlan, plan_conversion
 from kiln.ffmpeg.probe import MediaInfo, StreamInfo
 from kiln.settings import EncodeSettings
 from tests.media_factories import audio_stream, make_media_info, subtitle_stream, video_stream
@@ -135,6 +137,20 @@ def test_styled_subtitles_also_keep_their_original() -> None:
         "subtitle-5.eng.vtt",
         "subtitle-5.eng.ass",
     ]
+
+
+def test_subtitles_read_with_ocr_are_copied_in_rather_than_written_by_ffmpeg() -> None:
+    media_info = _movie_with_titles()
+    plan = _dash_plan(media_info)
+    ocr_file = Path("C:/temp/subtitle-4.vtt")
+    plan = dataclasses.replace(
+        plan,
+        subtitles=[*plan.subtitles, SubtitlePlan(media_info.streams[4], "webvtt", ocr_file)],
+    )
+
+    assert subtitle_files(plan)[-1] == SubtitleFile(4, "webvtt", "subtitle-4.eng.vtt", ocr_file)
+    args = build_conversion_args("ffmpeg", media_info, plan, MANIFEST_PATH)
+    assert "0:4" not in args and str(MANIFEST_PATH.parent / "subtitle-4.eng.vtt") not in args
 
 
 def test_dash_offers_only_av1_h264_and_aac() -> None:

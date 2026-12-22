@@ -46,7 +46,8 @@ PRORES_PROFILE_NAMES = ("Proxy", "LT", "Standard", "HQ")
 BFLIX_DESCRIPTION = (
     "Kiln decides per file: a plain MP4, or a DASH export when there are several audio "
     "tracks or subtitles. Video that browsers play is copied unless AV1 saves enough; other "
-    "video is encoded to AV1. Audio becomes AAC."
+    "video is encoded to AV1. Audio becomes AAC. Image subtitles are read with OCR when "
+    "seconv and Tesseract are installed."
 )
 BFLIX_NO_OUTPUT_FOLDER_WARNING = (
     "Choose an output folder: next to the source, Bflix lists the original and the export as "

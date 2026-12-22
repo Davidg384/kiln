@@ -59,6 +59,7 @@ class AppSettings:
     output: OutputSettings = field(default_factory=OutputSettings)
     include_subfolders: bool = True
     ffmpeg_dir: str = ""
+    seconv_dir: str = ""
     last_directory: str = ""
 
 

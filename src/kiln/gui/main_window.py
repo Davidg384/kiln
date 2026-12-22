@@ -25,7 +25,7 @@ from kiln.ffmpeg.executables import FFmpegTools, find_tools_in_directory, locate
 from kiln.ffmpeg.gpu import GpuInfo
 from kiln.ffmpeg.probe import MediaInfo
 from kiln.files.video_scanner import VIDEO_EXTENSIONS, find_video_files, is_video_file
-from kiln.gui.background_tasks import EncoderDetectionTask, ProbeTask
+from kiln.gui.background_tasks import EncoderDetectionTask, OcrDetectionTask, ProbeTask
 from kiln.gui.queue.controller import QueueController
 from kiln.gui.queue.model import QueueModel
 from kiln.gui.widgets.library_panel import LibraryPanel
@@ -34,6 +34,7 @@ from kiln.gui.widgets.settings_panel import SettingsPanel
 from kiln.gui.widgets.track_selection_dialog import TrackSelectionDialog
 from kiln.jobs.job import JobContext, JobRequest, SizeEstimate, estimate_job
 from kiln.jobs.queue_item import QueueItem, QueueItemStatus
+from kiln.ocr.tools import SECONV_NAME, OcrTools
 from kiln.settings import AppSettings, save_settings
 
 _PROBE_THREAD_COUNT = 4
@@ -44,6 +45,9 @@ _FFMPEG_HELP = (
     "FFmpeg was not found. Install it, for example with\n\n"
     "    winget install Gyan.FFmpeg\n\n"
     "and restart the app, or choose the folder that contains ffmpeg.exe and ffprobe.exe."
+)
+_OCR_MISSING = (
+    "OCR: seconv and Tesseract not found, so Bflix leaves image subtitles (PGS, VobSub) out"
 )
 
 
@@ -57,6 +61,7 @@ class MainWindow(QMainWindow):
         self._ffmpeg_tools: FFmpegTools | None = locate_ffmpeg(settings.ffmpeg_dir)
         self._gpu_info = GpuInfo()
         self._compiled_encoders: frozenset[str] = frozenset()
+        self._ocr_tools: OcrTools | None = None
         self._probe_thread_pool = QThreadPool(self)
         self._probe_thread_pool.setMaxThreadCount(_PROBE_THREAD_COUNT)
         self._background_thread_pool = QThreadPool(self)
@@ -76,6 +81,7 @@ class MainWindow(QMainWindow):
         self._build_layout()
         self._connect_signals()
         self._detect_encoders_and_gpu()
+        self._detect_ocr_tools()
         if settings.last_directory and Path(settings.last_directory).is_dir():
             self.library_panel.open_folder(Path(settings.last_directory))
         if self._ffmpeg_tools is None:
@@ -91,6 +97,7 @@ class MainWindow(QMainWindow):
         self._add_menu_action(file_menu, "Quit", self.close, QKeySequence.StandardKey.Quit)
         tools_menu = self.menuBar().addMenu("&Tools")
         self._add_menu_action(tools_menu, "Locate FFmpeg…", self._choose_ffmpeg_folder)
+        self._add_menu_action(tools_menu, "Locate seconv (OCR)…", self._choose_seconv_folder)
         self._add_menu_action(tools_menu, "Detect GPU Again", self._detect_encoders_and_gpu)
         help_menu = self.menuBar().addMenu("&Help")
         self._add_menu_action(help_menu, "About", self._show_about)
@@ -231,6 +238,27 @@ class MainWindow(QMainWindow):
         self.log_view.appendPlainText(f"GPU: {gpu_info.summary()}")
         self.settings_panel.set_detected_encoders(gpu_info, compiled_encoders)
 
+    def _detect_ocr_tools(self) -> None:
+        task = OcrDetectionTask(self._settings.seconv_dir)
+        task.signals.finished.connect(self._on_ocr_tools_detected)
+        self._run_in_background(task, self._background_thread_pool)
+
+    def _on_ocr_tools_detected(self, ocr_tools: OcrTools | None) -> None:
+        self._ocr_tools = ocr_tools
+        self.log_view.appendPlainText(f"OCR: {ocr_tools.summary()}" if ocr_tools else _OCR_MISSING)
+        self.queue_model.update_estimates(self._estimate_item)
+
+    def _choose_seconv_folder(self) -> None:
+        folder = QFileDialog.getExistingDirectory(self, f"Folder containing {SECONV_NAME}")
+        if not folder:
+            return
+        if not (Path(folder) / SECONV_NAME).is_file():
+            QMessageBox.warning(self, APP_NAME, f"That folder has no {SECONV_NAME}.")
+            return
+        self._settings.seconv_dir = folder
+        self._save_settings()
+        self._detect_ocr_tools()
+
     def _prompt_for_ffmpeg(self) -> None:
         message_box = QMessageBox(
             QMessageBox.Icon.Warning, "FFmpeg not found", _FFMPEG_HELP, parent=self
@@ -263,7 +291,12 @@ class MainWindow(QMainWindow):
 
     def _job_context(self) -> JobContext:
         tools = self._ffmpeg_tools or FFmpegTools("ffmpeg", "ffprobe")
-        return JobContext(tools, self._gpu_info.working_encoders, self._compiled_encoders or None)
+        return JobContext(
+            tools,
+            self._gpu_info.working_encoders,
+            self._compiled_encoders or None,
+            self._ocr_tools,
+        )
 
     def _choose_files(self) -> None:
         patterns = " ".join(f"*{extension}" for extension in sorted(VIDEO_EXTENSIONS))

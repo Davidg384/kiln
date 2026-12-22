@@ -126,6 +126,74 @@ def test_image_subtitles_beside_text_ones_are_left_out_with_a_warning() -> None:
     ]
 
 
+def _image_subtitle(
+    index: int, codec: str = "hdmv_pgs_subtitle", language: str = "eng"
+) -> StreamInfo:
+    return StreamInfo(index=index, kind="subtitle", codec=codec, language=language)
+
+
+@pytest.mark.parametrize("image_codec", ["dvd_subtitle", "hdmv_pgs_subtitle"])
+def test_image_subtitles_in_an_installed_language_are_read_with_ocr(image_codec: str) -> None:
+    media_info = _episode(video_stream(0), _aac(), _image_subtitle(2, image_codec))
+    decision = decide(media_info, SETTINGS, frozenset({"eng"}))
+
+    assert decision.form == "dash" and decision.skip_reason is None
+    assert [stream.index for stream in decision.ocr_subtitles] == [2]
+    assert decision.left_out == ()
+
+
+def test_image_subtitles_without_a_language_are_read_as_english() -> None:
+    media_info = _episode(video_stream(0), _aac(), _image_subtitle(2, language=""))
+    assert decide(media_info, SETTINGS, frozenset({"eng"})).ocr_subtitles
+
+
+def test_ocr_uses_tesseract_language_names() -> None:
+    media_info = _episode(video_stream(0), _aac(), _image_subtitle(2, language="fre"))
+    assert decide(media_info, SETTINGS, frozenset({"fra"})).ocr_subtitles
+
+
+def test_image_subtitles_in_a_missing_language_are_left_out_naming_the_language() -> None:
+    media_info = _episode(
+        video_stream(0),
+        _aac(),
+        _image_subtitle(2),
+        _image_subtitle(3, "dvd_subtitle", language="jpn"),
+        _image_subtitle(4, "dvb_subtitle"),
+    )
+    decision = decide(media_info, SETTINGS, frozenset({"eng"}))
+
+    assert [stream.index for stream in decision.ocr_subtitles] == [2]
+    assert [stream.index for stream in decision.left_out] == [3, 4]
+    assert decision.left_out_warning == (
+        "Left out 2 track(s) that Bflix can't play: #3 jpn (dvd_subtitle), "
+        "#4 eng (dvb_subtitle). Install Tesseract language data for jpn to read them with OCR"
+    )
+
+
+def test_a_file_whose_image_subtitles_ocr_cannot_read_is_still_skipped() -> None:
+    media_info = _episode(video_stream(0), _aac(), _image_subtitle(2, language="jpn"))
+    decision = decide(media_info, SETTINGS, frozenset({"eng"}))
+    assert decision.skip_reason == ONLY_UNEXPORTABLE_SUBTITLES
+
+
+def test_plan_lists_subtitles_read_with_ocr_in_stream_order() -> None:
+    media_info = _episode(video_stream(0), _aac(), _image_subtitle(2), subtitle_stream(3))
+    decision = decide(media_info, SETTINGS, frozenset({"eng"}))
+    ocr_file = Path("C:/temp/subtitle-2.vtt")
+
+    before_ocr = plan_bflix_conversion(media_info, SETTINGS, decision, encodes_video=False)
+    after_ocr = plan_bflix_conversion(
+        media_info, SETTINGS, decision, encodes_video=False, ocr_files={2: ocr_file}
+    )
+
+    assert [(s.stream.index, s.codec, s.text_file) for s in before_ocr.subtitles] == [
+        (2, "webvtt", None),
+        (3, "webvtt", None),
+    ]
+    assert [s.text_file for s in after_ocr.subtitles] == [ocr_file, None]
+    assert after_ocr.warnings == []
+
+
 def test_a_second_video_track_is_left_out_with_a_warning() -> None:
     media_info = _episode(video_stream(0), _aac(), video_stream(2, codec="mjpeg"))
     decision = decide(media_info, SETTINGS)

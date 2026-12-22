@@ -42,6 +42,8 @@ from kiln.files.output_paths import (
 from kiln.files.output_replacement import replace_output_files
 from kiln.jobs.bflix_job import BflixChoice, choose_bflix_conversion, output_size_warning
 from kiln.jobs.size_check import SizeCheckError
+from kiln.jobs.subtitle_ocr import SubtitleOcrError
+from kiln.ocr.tools import OcrTools
 from kiln.settings import EncodeSettings, OutputSettings
 
 _EXTRACTION_PROGRESS_WEIGHT = 0.15
@@ -54,6 +56,11 @@ class JobContext:
     tools: FFmpegTools
     gpu_encoders: frozenset[str] = frozenset()
     available_encoders: frozenset[str] | None = None
+    ocr_tools: OcrTools | None = None
+
+    @property
+    def ocr_languages(self) -> frozenset[str] | None:
+        return self.ocr_tools.languages if self.ocr_tools else None
 
 
 @dataclass(frozen=True)
@@ -95,7 +102,7 @@ class JobRequest:
     def plan_conversion(self, context: JobContext) -> ConversionPlan:
         """The conversion to run. For Bflix, the one before the size check decides."""
         if self.encode_settings.bflix:
-            decision = decide(self.media_info, self.encode_settings)
+            decision = decide(self.media_info, self.encode_settings, context.ocr_languages)
             return plan_bflix_conversion(
                 self.media_info,
                 self.encode_settings,
@@ -155,7 +162,9 @@ def estimate_job(request: JobRequest, context: JobContext) -> SizeEstimate:
     if request.extracts_tracks:
         total_size += estimate_extraction_size(request.media_info, request.extraction_streams())
     if request.uses_bflix and (
-        skip_reason := decide(request.media_info, request.encode_settings).skip_reason
+        skip_reason := decide(
+            request.media_info, request.encode_settings, context.ocr_languages
+        ).skip_reason
     ):
         return SizeEstimate(None, skip_reason)
     if request.converts:
@@ -210,6 +219,9 @@ def _encoding_label(plan: ConversionPlan) -> str:
 
 def _complete_dash_manifest(manifest_path: Path, plan: ConversionPlan) -> str | None:
     try:
+        for subtitle_file in subtitle_files(plan):
+            if subtitle_file.text_file is not None:
+                shutil.copyfile(subtitle_file.text_file, manifest_path.parent / subtitle_file.name)
         complete_manifest(manifest_path, plan)
     except (OSError, ValueError, SyntaxError) as exc:
         return f"Could not finish the DASH manifest: {exc}"
@@ -317,11 +329,6 @@ def _delete_source(source: Path, output_paths: list[Path], use_recycle_bin: bool
         source.unlink()
 
 
-def _last_error_line(error_output: str, returncode: int) -> str:
-    lines = [line for line in error_output.splitlines() if line.strip()]
-    return lines[-1] if lines else f"FFmpeg exited with code {returncode}"
-
-
 def _choose_bflix_conversion(
     request: JobRequest,
     context: JobContext,
@@ -339,8 +346,9 @@ def _choose_bflix_conversion(
             context.available_encoders,
             on_progress,
             cancel_event,
+            context.ocr_tools,
         )
-    except (PlanError, SizeCheckError) as exc:
+    except (PlanError, SizeCheckError, SubtitleOcrError) as exc:
         result.error = str(exc)
         return None
     result.outcome = choice.outcome
@@ -365,6 +373,22 @@ def run_job(
             return result
         bflix_choice = choice
     try:
+        _run_steps(request, context, on_progress, cancel_event, bflix_choice, result)
+    finally:
+        if bflix_choice.ocr_folder is not None:
+            shutil.rmtree(bflix_choice.ocr_folder, ignore_errors=True)
+    return result
+
+
+def _run_steps(
+    request: JobRequest,
+    context: JobContext,
+    on_progress: ProgressCallback,
+    cancel_event: threading.Event,
+    bflix_choice: BflixChoice,
+    result: JobResult,
+) -> None:
+    try:
         steps = _plan_steps(
             request,
             context,
@@ -374,10 +398,10 @@ def run_job(
         )
     except PlanError as exc:
         result.error = str(exc)
-        return result
+        return
     if not steps:
         result.error = "No tracks selected to extract"
-        return result
+        return
 
     duration = request.media_info.duration
     completed_weight = bflix_choice.progress_used
@@ -405,18 +429,18 @@ def run_job(
             _delete_partial_outputs(step)
             result.cancelled = run_result.cancelled
             if not run_result.cancelled:
-                result.error = _last_error_line(run_result.error_output, run_result.returncode)
+                result.error = run_result.last_error_line()
             result.ffmpeg_error_output = run_result.error_output
-            return result
+            return
         if step.finish is not None and (problem := step.finish()):
             _delete_partial_outputs(step)
             result.error = problem
-            return result
+            return
         try:
             _publish_working_folder(step)
         except OSError as exc:
             result.error = f"Could not replace the previous output: {exc}"
-            return result
+            return
         result.output_paths.extend(step.output_paths)
         result.output_size += _size_on_disk(step)
         completed_weight += step.progress_weight
@@ -442,4 +466,3 @@ def run_job(
             result.source_deleted = True
         except OSError as exc:
             result.warnings.append(f"Could not delete the source file: {exc}")
-    return result
