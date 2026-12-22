@@ -3,6 +3,8 @@
 A desktop app for batch converting, compressing and splitting video files. It
 uses FFmpeg for the encoding and PySide6 (Qt) for the interface.
 
+![Kiln converting a folder of videos to AV1: the library on the left, the queue with size estimates and progress in the middle, and encoding settings on the right](docs/screenshots/main-window.png)
+
 ## Features
 
 - **Add videos** one file at a time, or open a folder (with or without its
@@ -27,6 +29,9 @@ uses FFmpeg for the encoding and PySide6 (Qt) for the interface.
 - **MKV track extraction** saves each video, audio and (optionally) subtitle
   track as its own file without re-encoding. Use **Tracks…** to choose the
   tracks for a single file, or **Extract only** to skip conversion.
+
+  ![Choosing which video, audio and subtitle tracks of an MKV file to extract](docs/screenshots/track-dialog.png)
+
 - **Audio**: Auto (the best codec for the container), copy, AAC, Opus, MP3,
   Vorbis, AC-3, FLAC, PCM or none. Bitrate scales up for surround tracks.
 - **Optional resizing** (2160p–480p, never upscaled) and frame-rate capping.
