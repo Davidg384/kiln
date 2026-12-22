@@ -11,7 +11,13 @@ from pathlib import Path
 from send2trash import send2trash
 
 from kiln.conversion.arguments import build_conversion_args
-from kiln.conversion.dash import MANIFEST_FILE_NAME, complete_manifest, subtitle_output_paths
+from kiln.conversion.dash import (
+    MANIFEST_FILE_NAME,
+    WORKING_FOLDER_NAME,
+    complete_manifest,
+    generated_files,
+    subtitle_output_paths,
+)
 from kiln.conversion.plan import ConversionPlan, PlanError, plan_conversion
 from kiln.conversion.size_estimate import estimate_conversion_size, estimate_extraction_size
 from kiln.conversion.track_extraction import (
@@ -30,6 +36,7 @@ from kiln.files.output_paths import (
     is_same_path,
     tracks_directory,
 )
+from kiln.files.output_replacement import replace_output_files
 from kiln.settings import EncodeSettings, OutputSettings
 
 _EXTRACTION_PROGRESS_WEIGHT = 0.15
@@ -107,7 +114,7 @@ class _FFmpegStep:
     output_paths: list[Path]
     progress_weight: float
     output_folder: Path | None = None
-    created_output_folder: bool = False
+    working_folder: Path | None = None
     finish: Callable[[], None] | None = None
 
 
@@ -188,16 +195,23 @@ def _dash_conversion_step(
         request.output_settings.overwrite,
         protected_path=source,
     )
+    # An existing output is only replaced once the new one is complete.
+    working_folder = output_folder
+    if output_folder.exists():
+        working_folder = available_output_path(output_folder / WORKING_FOLDER_NAME, overwrite=False)
     manifest_path = output_folder / MANIFEST_FILE_NAME
-    args = build_conversion_args(context.tools.ffmpeg_path, request.media_info, plan, manifest_path)
+    working_manifest_path = working_folder / MANIFEST_FILE_NAME
+    args = build_conversion_args(
+        context.tools.ffmpeg_path, request.media_info, plan, working_manifest_path
+    )
     return _FFmpegStep(
         _encoding_label(plan),
         args,
         [manifest_path, *subtitle_output_paths(plan, manifest_path)],
         progress_weight,
         output_folder=output_folder,
-        created_output_folder=not output_folder.exists(),
-        finish=functools.partial(_complete_dash_manifest, manifest_path, plan, warnings),
+        working_folder=working_folder,
+        finish=functools.partial(_complete_dash_manifest, working_manifest_path, plan, warnings),
     )
 
 
@@ -213,18 +227,26 @@ def _plan_steps(request: JobRequest, context: JobContext, warnings: list[str]) -
 
 
 def _delete_partial_outputs(step: _FFmpegStep) -> None:
-    if step.output_folder is not None and step.created_output_folder:
-        shutil.rmtree(step.output_folder, ignore_errors=True)
+    if step.working_folder is not None:
+        shutil.rmtree(step.working_folder, ignore_errors=True)
         return
     for path in step.output_paths:
         path.unlink(missing_ok=True)
 
 
+def _publish_working_folder(step: _FFmpegStep) -> None:
+    if step.working_folder is None or step.output_folder is None:
+        return
+    if step.working_folder != step.output_folder:
+        replace_output_files(
+            step.working_folder, step.output_folder, generated_files(step.output_folder)
+        )
+
+
 def _size_on_disk(step: _FFmpegStep) -> int:
+    written_files = {path for path in step.output_paths if path.is_file()}
     if step.output_folder is not None:
-        written_files = [path for path in step.output_folder.rglob("*") if path.is_file()]
-    else:
-        written_files = [path for path in step.output_paths if path.is_file()]
+        written_files.update(generated_files(step.output_folder))
     return sum(path.stat().st_size for path in written_files)
 
 
@@ -266,6 +288,8 @@ def run_job(
     for step in steps:
         for path in step.output_paths:
             path.parent.mkdir(parents=True, exist_ok=True)
+        if step.working_folder is not None:
+            step.working_folder.mkdir(parents=True, exist_ok=True)
 
         def report_step_progress(
             progress: FFmpegProgress,
@@ -290,6 +314,11 @@ def run_job(
             return result
         if step.finish is not None:
             step.finish()
+        try:
+            _publish_working_folder(step)
+        except OSError as exc:
+            result.error = f"Could not replace the previous output: {exc}"
+            return result
         result.output_paths.extend(step.output_paths)
         result.output_size += _size_on_disk(step)
         completed_weight += step.progress_weight

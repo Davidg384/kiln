@@ -217,3 +217,106 @@ def test_failed_dash_job_removes_its_output_folder(
     assert not result.succeeded
     assert not (multilingual_mkv.parent / "film_converted").exists()
     assert multilingual_mkv.exists()
+
+
+def _write_test_video(path: Path, tools: FFmpegTools, seconds: int) -> None:
+    subprocess.run(
+        [
+            *(tools.ffmpeg_path, "-hide_banner", "-loglevel", "error", "-y"),
+            *("-f", "lavfi", "-i", f"testsrc2=s=160x120:r=10:d={seconds}"),
+            *("-f", "lavfi", "-i", f"sine=d={seconds}"),
+            *("-c:v", "libx264", "-c:a", "aac", str(path)),
+        ],
+        check=True,
+    )
+
+
+def _overwriting_dash_request(source: Path, tools: FFmpegTools) -> JobRequest:
+    return JobRequest(
+        media_info=probe_media_file(tools.ffprobe_path, source),
+        encode_settings=EncodeSettings(container="dash", video_codec="vp9", speed=0, use_gpu=False),
+        output_settings=OutputSettings(overwrite=True),
+    )
+
+
+def _file_contents(folder: Path) -> dict[str, bytes]:
+    return {
+        path.relative_to(folder).as_posix(): path.read_bytes()
+        for path in folder.rglob("*")
+        if path.is_file()
+    }
+
+
+@pytest.fixture
+def long_dash_output(tmp_path: Path, tools: FFmpegTools) -> tuple[Path, Path]:
+    """A 12-second source and the DASH folder made from it, with a file of the user's added."""
+    source = tmp_path / "clip.mkv"
+    _write_test_video(source, tools, seconds=12)
+    _, result = _run_recording_progress(_overwriting_dash_request(source, tools), tools)
+    assert result.succeeded, result.error
+    output_folder = tmp_path / "clip_converted"
+    assert (output_folder / "chunk-stream0-00003.webm").is_file()
+    (output_folder / "poster.jpg").write_bytes(b"not made by Kiln")
+    return source, output_folder
+
+
+def test_replacing_dash_output_removes_only_stale_generated_files(
+    tools: FFmpegTools, long_dash_output: tuple[Path, Path]
+) -> None:
+    source, output_folder = long_dash_output
+    _write_test_video(source, tools, seconds=2)
+    _, result = _run_recording_progress(_overwriting_dash_request(source, tools), tools)
+    assert result.succeeded, result.error
+
+    contents = _file_contents(output_folder)
+    assert contents.pop("poster.jpg") == b"not made by Kiln"
+    assert sorted(contents) == [
+        "chunk-stream0-00001.webm",
+        "chunk-stream1-00001.webm",
+        "init-stream0.webm",
+        "init-stream1.webm",
+        "manifest.mpd",
+    ]
+    assert result.output_size == sum(len(content) for content in contents.values())
+    assert result.output_paths == [output_folder / "manifest.mpd"]
+    replaced = probe_media_file(tools.ffprobe_path, output_folder / "manifest.mpd")
+    assert replaced.duration == pytest.approx(2, abs=0.2)
+
+
+def test_failed_replacement_keeps_the_previous_dash_output(
+    tools: FFmpegTools, long_dash_output: tuple[Path, Path]
+) -> None:
+    source, output_folder = long_dash_output
+    previous_contents = _file_contents(output_folder)
+    request = _overwriting_dash_request(source, tools)
+    source.write_bytes(b"not a video any more")
+    _, result = _run_recording_progress(request, tools)
+    assert not result.succeeded and result.error
+    assert _file_contents(output_folder) == previous_contents
+
+
+def test_cancelled_replacement_keeps_the_previous_dash_output(
+    tools: FFmpegTools, long_dash_output: tuple[Path, Path]
+) -> None:
+    source, output_folder = long_dash_output
+    previous_contents = _file_contents(output_folder)
+    request = _overwriting_dash_request(source, tools)
+    cancel_event = threading.Event()
+    cancel_event.set()
+    result = run_job(request, _job_context(tools), lambda *_: None, cancel_event)
+    if result.cancelled:
+        assert _file_contents(output_folder) == previous_contents
+    else:
+        assert result.succeeded, result.error
+
+
+def test_unpublishable_replacement_reports_an_error_and_keeps_the_previous_output(
+    tools: FFmpegTools, long_dash_output: tuple[Path, Path]
+) -> None:
+    source, output_folder = long_dash_output
+    (output_folder / "init-stream1.webm").unlink()
+    (output_folder / "init-stream1.webm").mkdir()
+    previous_contents = _file_contents(output_folder)
+    _, result = _run_recording_progress(_overwriting_dash_request(source, tools), tools)
+    assert result.error and "Could not replace the previous output" in result.error
+    assert _file_contents(output_folder) == previous_contents
