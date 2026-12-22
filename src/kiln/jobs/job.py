@@ -100,6 +100,7 @@ class JobResult:
     ffmpeg_error_output: str = ""
     cancelled: bool = False
     source_deleted: bool = False
+    source_kept_reason: str | None = None
     output_size: int = 0
 
     @property
@@ -115,7 +116,7 @@ class _FFmpegStep:
     progress_weight: float
     output_folder: Path | None = None
     working_folder: Path | None = None
-    finish: Callable[[], None] | None = None
+    finish: Callable[[], str | None] | None = None  # Returns what went wrong, if anything.
 
 
 def estimate_job(request: JobRequest, context: JobContext) -> SizeEstimate:
@@ -159,7 +160,7 @@ def _conversion_step(
     plan = request.plan_conversion(context)
     warnings.extend(plan.warnings)
     if plan.container.is_dash:
-        return _dash_conversion_step(request, context, plan, progress_weight, warnings)
+        return _dash_conversion_step(request, context, plan, progress_weight)
     source = request.media_info.path
     output_path = conversion_output_path(
         source, request.source_root, request.output_settings, plan.container.extension
@@ -175,11 +176,12 @@ def _encoding_label(plan: ConversionPlan) -> str:
     return "Encoding (GPU)" if plan.uses_gpu else "Encoding"
 
 
-def _complete_dash_manifest(manifest_path: Path, plan: ConversionPlan, warnings: list[str]) -> None:
+def _complete_dash_manifest(manifest_path: Path, plan: ConversionPlan) -> str | None:
     try:
         complete_manifest(manifest_path, plan)
     except (OSError, ValueError, SyntaxError) as exc:
-        warnings.append(f"Could not add subtitles and track names to the DASH manifest: {exc}")
+        return f"Could not add subtitles and track names to the DASH manifest: {exc}"
+    return None
 
 
 def _dash_conversion_step(
@@ -187,7 +189,6 @@ def _dash_conversion_step(
     context: JobContext,
     plan: ConversionPlan,
     progress_weight: float,
-    warnings: list[str],
 ) -> _FFmpegStep:
     source = request.media_info.path
     output_folder = available_output_path(
@@ -211,7 +212,7 @@ def _dash_conversion_step(
         progress_weight,
         output_folder=output_folder,
         working_folder=working_folder,
-        finish=functools.partial(_complete_dash_manifest, working_manifest_path, plan, warnings),
+        finish=functools.partial(_complete_dash_manifest, working_manifest_path, plan),
     )
 
 
@@ -285,6 +286,7 @@ def run_job(
 
     duration = request.media_info.duration
     completed_weight = 0.0
+    finish_problems: list[str] = []
     for step in steps:
         for path in step.output_paths:
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -312,8 +314,9 @@ def run_job(
                 result.error = _last_error_line(run_result.error_output, run_result.returncode)
             result.ffmpeg_error_output = run_result.error_output
             return result
-        if step.finish is not None:
-            step.finish()
+        if step.finish is not None and (problem := step.finish()):
+            result.warnings.append(problem)
+            finish_problems.append(problem)
         try:
             _publish_working_folder(step)
         except OSError as exc:
@@ -324,7 +327,10 @@ def run_job(
         completed_weight += step.progress_weight
 
     on_progress(1.0, "Done")
-    if request.output_settings.delete_source:
+    if request.output_settings.delete_source and finish_problems:
+        result.source_kept_reason = "; ".join(finish_problems)
+        result.warnings.append("The source file was kept because the output is incomplete")
+    elif request.output_settings.delete_source:
         try:
             _delete_source(
                 request.media_info.path,

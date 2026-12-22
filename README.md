@@ -43,7 +43,8 @@ uses FFmpeg for the encoding and PySide6 (Qt) for the interface.
 - **Subtitles** are kept when the container allows. They are converted to
   mov_text for MP4/MOV and to WebVTT for WebM and DASH.
 - **Delete sources after success**, to the Recycle Bin by default. A source is
-  only removed when every output was written.
+  only removed when every output was written and, for DASH, the manifest was
+  completed with its subtitles and track names.
 
 Settings are saved to `%APPDATA%\Kiln\settings.json`.
 
@@ -143,6 +144,12 @@ version as the Ruff in your virtual environment.
 
 `tests/jobs/test_job_integration.py` runs real FFmpeg jobs and is skipped when
 FFmpeg isn't installed.
+
+`tests/gui/` opens the real window without a display, using Qt's `offscreen`
+platform.
+
+GitHub Actions runs the tests and the pre-commit checks on every pull request
+and on every push to `main` (`.github/workflows/ci.yml`).
 
 ### Layout
 
