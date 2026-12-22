@@ -3,7 +3,7 @@ from pathlib import Path
 
 from kiln.conversion.arguments import build_conversion_args
 from kiln.conversion.codecs import compatible_audio_codecs, compatible_video_codecs
-from kiln.conversion.dash import complete_manifest, keyframe_interval
+from kiln.conversion.dash import complete_manifest, generated_files, keyframe_interval
 from kiln.conversion.plan import ConversionPlan, plan_conversion
 from kiln.ffmpeg.probe import MediaInfo, StreamInfo
 from kiln.settings import EncodeSettings
@@ -127,3 +127,27 @@ def test_complete_manifest_names_tracks_and_lists_subtitles(tmp_path: Path) -> N
     assert subtitles.find(f"{MPD}Role").get("value") == "subtitle"  # type: ignore[union-attr]
     assert subtitles.findtext(f"{MPD}Representation/{MPD}BaseURL") == "subtitle-3.eng.vtt"
     assert "ns0:" not in manifest_path.read_text(encoding="utf-8")
+
+
+def test_generated_files_leaves_out_unrelated_names(tmp_path: Path) -> None:
+    generated_names = {
+        "manifest.mpd",
+        "init-stream0.webm",
+        "chunk-stream1-00012.webm",
+        "chunk-stream0-100000.webm",
+        "subtitle-3.eng.vtt",
+        "subtitle-4.pt-BR.vtt",
+    }
+    unrelated_names = {
+        "poster.jpg",
+        "trailer.webm",
+        "chunk-stream0-00001.webm.bak",
+        "my chunk-stream0-00001.webm",
+        "subtitle-french.vtt",
+    }
+    for name in generated_names | unrelated_names:
+        (tmp_path / name).touch()
+    nested_folder = tmp_path / "backup"
+    nested_folder.mkdir()
+    (nested_folder / "manifest.mpd").touch()
+    assert {path.name for path in generated_files(tmp_path)} == generated_names

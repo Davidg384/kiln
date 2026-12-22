@@ -57,6 +57,10 @@ named like the source (plus the file name suffix) that holds:
 - `init-stream*.webm` and `chunk-stream*.webm`, about 4 seconds each
 - `subtitle-<track>.<language>.vtt` for each text subtitle track
 
+When overwriting is on, an existing output is replaced only after the new encode
+finishes. Files with the names above are replaced or removed, and anything else
+in the folder is left alone.
+
 The manifest marks the source's default audio track as the main one and keeps
 track titles as labels, so players can show names like "English 5.1". Image
 subtitles (such as Blu-ray PGS) can't be converted to WebVTT and are left out
@@ -168,6 +172,7 @@ Everything outside `gui/` is Qt-free.
 | `conversion/size_estimate.py` | Output-size estimates |
 | `files/video_scanner.py` | Finding video files in a folder |
 | `files/output_paths.py` | Where outputs are written |
+| `files/output_replacement.py` | Swapping previous output files for new ones |
 | `jobs/job.py` | Runs one queued file: extract, convert, delete the source |
 | `jobs/queue_item.py` | State of one file in the queue |
 | `gui/main_window.py` | Main window that wires everything together |

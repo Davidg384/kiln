@@ -5,6 +5,7 @@ WebVTT files beside the manifest and listed in it afterwards, along with track
 names and which audio track plays by default.
 """
 
+import re
 import xml.etree.ElementTree as ElementTree
 from pathlib import Path
 
@@ -12,7 +13,14 @@ from kiln.conversion.plan import AudioPlan, ConversionPlan, SubtitlePlan
 
 MANIFEST_FILE_NAME = "manifest.mpd"
 SEGMENT_SECONDS = 4
+WORKING_FOLDER_NAME = ".kiln-partial"
 
+_GENERATED_FILE_NAME = re.compile(
+    r"manifest\.mpd"
+    r"|init-stream\d+\.webm"
+    r"|chunk-stream\d+-\d{5,}\.webm"
+    r"|subtitle-\d+\.[\w-]+\.vtt"
+)
 _DEFAULT_FPS = 30.0
 _UNDETERMINED_LANGUAGE = "und"
 _SUBTITLE_BANDWIDTH = "256"
@@ -53,6 +61,15 @@ def subtitle_file_name(subtitle: SubtitlePlan) -> str:
 
 def subtitle_output_paths(plan: ConversionPlan, manifest_path: Path) -> list[Path]:
     return [manifest_path.parent / subtitle_file_name(subtitle) for subtitle in plan.subtitles]
+
+
+def generated_files(output_folder: Path) -> list[Path]:
+    """Files directly in ``output_folder`` that are named like Kiln's DASH output."""
+    return [
+        path
+        for path in output_folder.iterdir()
+        if _GENERATED_FILE_NAME.fullmatch(path.name) and path.is_file()
+    ]
 
 
 def _qualified(tag: str) -> str:
