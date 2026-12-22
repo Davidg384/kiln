@@ -39,6 +39,7 @@ COLUMN_TITLES = {
 
 _STATUS_COLORS = {
     QueueItemStatus.DONE: theme.SUCCESS,
+    QueueItemStatus.SKIPPED: theme.MUTED,
     QueueItemStatus.FAILED: theme.DANGER,
     QueueItemStatus.UNREADABLE: theme.DANGER,
     QueueItemStatus.CANCELLED: theme.WARNING,

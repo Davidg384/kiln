@@ -19,6 +19,9 @@ uses FFmpeg for the encoding and PySide6 (Qt) for the interface.
   ProRes, MPEG-4 Part 2 (Xvid), or copying the stream unchanged.
 - **Containers**: MP4, MKV, WebM, MOV, M4V and AVI, plus DASH streams for web
   players. Only codecs the container can hold are offered.
+- **Bflix preset** that decides per file how to make it stream in a browser,
+  with the least disk space and without silently losing a track. See
+  [The Bflix preset](#the-bflix-preset).
 - **DASH export** for web players such as dash.js and react-player. Video is
   AV1 or H.264 and audio is AAC, with one MP4 file per track. Each audio
   language becomes its own selectable track, and text subtitles become WebVTT
@@ -47,6 +50,44 @@ uses FFmpeg for the encoding and PySide6 (Qt) for the interface.
   can't be finished counts as failed.
 
 Settings are saved to `%APPDATA%\Kiln\settings.json`.
+
+## The Bflix preset
+
+Tick **Bflix** at the top of the Format card and Kiln decides for each file.
+The container, video codec and audio codec choices are turned off, and so are
+the track and file name suffix options: every track Bflix can play is kept, and
+outputs keep the source's name because Bflix takes episode titles from file
+names. Compression, speed, GPU, resolution and frame rate still apply whenever
+video is encoded.
+
+| Source | What Kiln does |
+| --- | --- |
+| At most one audio track and no subtitles | A plain MP4, `<name>.mp4`, with its index first |
+| Several audio tracks, or any text subtitles | A [DASH export](#playing-dash-output-in-a-web-page), a `<name>` folder |
+| H.264 8-bit 4:2:0, or AV1 8 or 10-bit 4:2:0 video | Copied, unless the size check says AV1 saves enough |
+| Any other video (HEVC, 10-bit H.264, MPEG-4, …) | Encoded to AV1, with a warning if it comes out larger |
+| A resolution or frame-rate change | Encoded to AV1 |
+| AAC audio | Copied |
+| Other audio | Encoded to AAC, keeping up to 7.1 channels |
+| Image subtitles (DVD, Blu-ray PGS) beside text ones | Left out with a warning, and the source is kept |
+| Only image subtitles | Skipped: nothing is written and the source is left alone |
+| A plain MP4 that Bflix already plays, index first | Skipped as **Already fine** |
+
+**Size check.** For video that Bflix can already play, Kiln encodes three
+20-second samples at about 20%, 50% and 80% of the video with the real encoder
+and settings, or the whole video when it is shorter than 3 minutes. It
+compares their video bytes with the source's video bytes for the same time
+ranges, counted from packet sizes (audio isn't counted). It encodes only when
+the samples come out at least 20% smaller; you can change that number under
+the Bflix checkbox. The check runs when the file's turn comes in the queue, so
+large folders still load quickly. It shows as "Checking size", can be stopped,
+and deletes its samples. The queue shows the outcome, such as "Copied video:
+AV1 would save only 4%".
+
+When a track is left out, the source is kept even if **Delete the source
+video** is on. Choose an output folder: next to the source, Bflix would list the
+original and the export as two episodes. If the output would have the source's
+own name, it gets a `_converted` suffix instead.
 
 ## Playing DASH output in a web page
 
@@ -188,13 +229,17 @@ Everything outside `gui/` is Qt-free.
 | `conversion/codecs.py` | Encoders, codecs, containers and what they accept |
 | `conversion/plan.py` | Decides streams, encoders and filters for one file |
 | `conversion/arguments.py` | Turns a conversion plan into FFmpeg arguments |
-| `conversion/dash.py` | DASH muxer arguments, subtitle files, the `sidx` reader and the finished manifest |
+| `conversion/bflix.py` | The Bflix preset's per-file decisions |
+| `conversion/dash.py` | DASH muxer arguments, subtitle files and the finished manifest |
+| `conversion/mp4_boxes.py` | Reading MP4 box headers: the `sidx` position and whether the index comes first |
 | `conversion/track_extraction.py` | Names and FFmpeg arguments for MKV track extraction |
 | `conversion/size_estimate.py` | Output-size estimates |
 | `files/video_scanner.py` | Finding video files in a folder |
 | `files/output_paths.py` | Where outputs are written |
 | `files/output_replacement.py` | Swapping previous output files for new ones |
 | `jobs/job.py` | Runs one queued file: extract, convert, delete the source |
+| `jobs/bflix_job.py` | The Bflix steps before converting: decide, check the size, skip |
+| `jobs/size_check.py` | Encoding size check samples and comparing them with the source |
 | `jobs/queue_item.py` | State of one file in the queue |
 | `gui/main_window.py` | Main window that wires everything together |
 | `gui/queue/` | Queue table model, progress delegate and the controller that runs it |

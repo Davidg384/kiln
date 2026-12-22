@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
     QRadioButton,
     QScrollArea,
     QSlider,
+    QSpinBox,
     QVBoxLayout,
     QWidget,
 )
@@ -42,6 +43,16 @@ from kiln.settings import (
 
 AUDIO_BITRATES_KBPS = (64, 96, 128, 160, 192, 256, 320)
 PRORES_PROFILE_NAMES = ("Proxy", "LT", "Standard", "HQ")
+BFLIX_DESCRIPTION = (
+    "Kiln decides per file: a plain MP4, or a DASH export when there are several audio "
+    "tracks or subtitles. Video that browsers play is copied unless AV1 saves enough; other "
+    "video is encoded to AV1. Audio becomes AAC."
+)
+BFLIX_NO_OUTPUT_FOLDER_WARNING = (
+    "Choose an output folder: next to the source, Bflix lists the original and the export as "
+    "two episodes."
+)
+_BFLIX_VIDEO_CODEC = VIDEO_CODECS["svt-av1"]
 
 
 def _compression_description(compression: int) -> str:
@@ -130,6 +141,19 @@ class SettingsPanel(QScrollArea):
 
     def _build_format_card(self) -> None:
         layout = self._add_card("Format")
+        self.bflix = QCheckBox("Bflix: make each file stream in a browser")
+        layout.addWidget(self.bflix)
+        saving_row = QHBoxLayout()
+        saving_row.addWidget(QLabel("Encode playable video to AV1 if it saves"))
+        self.bflix_min_saving = QSpinBox()
+        self.bflix_min_saving.setRange(1, 90)
+        self.bflix_min_saving.setSuffix(" %")
+        saving_row.addWidget(self.bflix_min_saving)
+        saving_row.addStretch()
+        self.bflix_saving_row = QWidget()
+        self.bflix_saving_row.setLayout(saving_row)
+        saving_row.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(self.bflix_saving_row)
         grid = QGridLayout()
         grid.setHorizontalSpacing(10)
         grid.setVerticalSpacing(8)
@@ -264,6 +288,10 @@ class SettingsPanel(QScrollArea):
         layout.addLayout(suffix_row)
         self.overwrite = QCheckBox("Overwrite existing output files")
         layout.addWidget(self.overwrite)
+        self.bflix_output_warning = create_muted_label(
+            BFLIX_NO_OUTPUT_FOLDER_WARNING, object_name="Warning"
+        )
+        layout.addWidget(self.bflix_output_warning)
 
     def _build_after_processing_card(self) -> None:
         layout = self._add_card("After processing")
@@ -274,6 +302,8 @@ class SettingsPanel(QScrollArea):
 
     def _load_settings(self, settings: AppSettings) -> None:
         encode, output = settings.encode, settings.output
+        self.bflix.setChecked(encode.bflix)
+        self.bflix_min_saving.setValue(encode.bflix_min_saving_percent)
         if not select_combo_data(self.container_combo, encode.container):
             self.container_combo.setCurrentIndex(0)
         self._populate_codec_combos(encode.video_codec, encode.audio_codec)
@@ -314,6 +344,8 @@ class SettingsPanel(QScrollArea):
             preserve_10bit=self.preserve_10bit.isChecked(),
             keep_all_audio=self.keep_all_audio.isChecked(),
             keep_subtitles=self.keep_subtitles.isChecked(),
+            bflix=self.bflix.isChecked(),
+            bflix_min_saving_percent=self.bflix_min_saving.value(),
         )
 
     def output_settings(self) -> OutputSettings:
@@ -367,7 +399,9 @@ class SettingsPanel(QScrollArea):
             combo.currentIndexChanged.connect(self._on_setting_changed)
         for slider in (self.compression_slider, self.speed_slider):
             slider.valueChanged.connect(self._on_setting_changed)
+        self.bflix_min_saving.valueChanged.connect(self._on_setting_changed)
         for toggle in (
+            self.bflix,
             self.preserve_10bit,
             self.keep_all_audio,
             self.keep_subtitles,
@@ -450,19 +484,42 @@ class SettingsPanel(QScrollArea):
             return ENCODERS[codec.gpu_encoder]
         return ENCODERS[codec.cpu_encoder] if codec.cpu_encoder else None
 
+    def _selected_video_codec(self) -> VideoCodec:
+        if self.bflix.isChecked():
+            return _BFLIX_VIDEO_CODEC
+        return VIDEO_CODECS.get(self.video_codec_combo.currentData() or "", VIDEO_CODECS["copy"])
+
+    def _refresh_bflix_controls(self) -> None:
+        bflix = self.bflix.isChecked()
+        self.bflix_saving_row.setVisible(bflix)
+        for widget in (
+            self.container_combo,
+            self.video_codec_combo,
+            self.audio_codec_combo,
+            self.keep_all_audio,
+            self.keep_subtitles,
+            self.filename_suffix_edit,
+        ):
+            widget.setEnabled(not bflix)
+        self.bflix_output_warning.setVisible(bflix and not self.output_to_custom_folder.isChecked())
+
     def _refresh_dependent_controls(self) -> None:
-        codec = VIDEO_CODECS.get(self.video_codec_combo.currentData() or "", VIDEO_CODECS["copy"])
+        codec = self._selected_video_codec()
         encoder = self._active_encoder(codec)
-        self.codec_description_label.setText(codec.description)
+        bflix = self.bflix.isChecked()
+        self.codec_description_label.setText(BFLIX_DESCRIPTION if bflix else codec.description)
         self._refresh_compression_controls(codec, encoder)
         self._refresh_speed_controls(codec, encoder)
 
         audio_codec = AUDIO_CODECS.get(
             self.audio_codec_combo.currentData() or "", AUDIO_CODECS["auto"]
         )
-        self.audio_bitrate_combo.setEnabled(audio_codec.key == "auto" or audio_codec.uses_bitrate)
+        self.audio_bitrate_combo.setEnabled(
+            bflix or audio_codec.key == "auto" or audio_codec.uses_bitrate
+        )
         for widget in (self.resolution_combo, self.frame_rate_combo, self.preserve_10bit):
             widget.setEnabled(not codec.is_copy)
+        self._refresh_bflix_controls()
 
         encodes_on_cpu_despite_gpu = (
             self.use_gpu.isChecked() and not codec.is_copy and not codec.gpu_encoder
