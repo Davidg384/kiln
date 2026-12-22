@@ -1,0 +1,174 @@
+"""Runs queued items one after another and reports overall progress."""
+
+import time
+
+from PySide6.QtCore import QObject, QThreadPool, Signal
+
+from kiln.formatting import format_duration, format_size
+from kiln.gui.background_tasks import JobTask
+from kiln.gui.queue.model import QueueModel
+from kiln.jobs.job import JobContext, JobRequest, JobResult
+from kiln.jobs.queue_item import QueueItem, QueueItemStatus
+from kiln.settings import EncodeSettings, OutputSettings
+
+_MIN_PROGRESS_FOR_ETA = 0.01
+
+
+def _progress_weight(item: QueueItem) -> float:
+    if item.media_info and item.media_info.duration:
+        return item.media_info.duration
+    return max(item.source_size / 1_000_000, 1.0)
+
+
+class QueueController(QObject):
+    running_changed = Signal(bool)
+    overall_progress = Signal(float, str)
+    log_message = Signal(str)
+    queue_finished = Signal(int, int)
+
+    def __init__(self, model: QueueModel) -> None:
+        super().__init__()
+        self._model = model
+        self._job_thread_pool = QThreadPool(self)
+        self._job_thread_pool.setMaxThreadCount(1)
+        self._context: JobContext | None = None
+        self._encode_settings = EncodeSettings()
+        self._output_settings = OutputSettings()
+        self._running_task: JobTask | None = None
+        self._current_item: QueueItem | None = None
+        self._processed_items: list[QueueItem] = []
+        self._stop_requested = False
+        self._started_at = 0.0
+
+    @property
+    def is_running(self) -> bool:
+        return self._current_item is not None
+
+    def start(
+        self,
+        context: JobContext,
+        encode_settings: EncodeSettings,
+        output_settings: OutputSettings,
+    ) -> None:
+        if self.is_running:
+            return
+        self._context = context
+        self._encode_settings = encode_settings
+        self._output_settings = output_settings
+        self._processed_items = []
+        self._stop_requested = False
+        self._started_at = time.monotonic()
+        if self._start_next_item():
+            self.running_changed.emit(True)
+
+    def stop(self) -> None:
+        self._stop_requested = True
+        if self._running_task is not None:
+            self._running_task.cancel_event.set()
+
+    def wait_until_done(self) -> None:
+        self._job_thread_pool.waitForDone()
+
+    def _start_next_item(self) -> bool:
+        item = None if self._stop_requested else self._model.next_ready_item()
+        if item is None or item.media_info is None or self._context is None:
+            return False
+        request = JobRequest(
+            media_info=item.media_info,
+            encode_settings=self._encode_settings,
+            output_settings=self._output_settings,
+            source_root=item.source_root,
+            selected_tracks=item.selected_tracks,
+        )
+        item.status = QueueItemStatus.PROCESSING
+        item.progress = 0.0
+        item.status_message = "Starting"
+        self._model.refresh_item(item)
+        self._current_item = item
+        self._running_task = JobTask(item.item_id, request, self._context)
+        self._running_task.signals.progress.connect(self._on_job_progress)
+        self._running_task.signals.finished.connect(self._on_job_finished)
+        self.log_message.emit(f"▶ {item.source_path}")
+        self._job_thread_pool.start(self._running_task)
+        return True
+
+    def _on_job_progress(self, item_id: int, fraction: float, message: str) -> None:
+        item = self._current_item
+        if item is None or item.item_id != item_id:
+            return
+        item.progress = fraction
+        item.status_message = message
+        self._model.refresh_item(item)
+        self._emit_overall_progress()
+
+    def _on_job_finished(self, item_id: int, result: JobResult) -> None:
+        item = self._current_item
+        if item is None or item.item_id != item_id:
+            return
+        self._apply_result(item, result)
+        self._model.refresh_item(item)
+        self._processed_items.append(item)
+        self._current_item = None
+        self._running_task = None
+        if self._start_next_item():
+            self._emit_overall_progress()
+        else:
+            self._finish_queue()
+
+    def _apply_result(self, item: QueueItem, result: JobResult) -> None:
+        for warning in result.warnings:
+            self.log_message.emit(f"  ⚠ {warning}")
+        if result.cancelled:
+            item.status, item.status_message = QueueItemStatus.CANCELLED, "Cancelled"
+            self.log_message.emit("  ✖ Cancelled")
+            return
+        if result.error:
+            item.status, item.status_message = QueueItemStatus.FAILED, result.error
+            self.log_message.emit(f"  ✖ {result.error}")
+            if result.ffmpeg_error_output and result.ffmpeg_error_output != result.error:
+                self.log_message.emit(result.ffmpeg_error_output)
+            return
+        item.status = QueueItemStatus.DONE
+        item.progress = 1.0
+        item.output_paths = result.output_paths
+        item.output_size = sum(
+            path.stat().st_size for path in result.output_paths if path.is_file()
+        )
+        item.status_message = "Done · source deleted" if result.source_deleted else "Done"
+        for path in result.output_paths:
+            self.log_message.emit(f"  ✔ {path}")
+        self.log_message.emit(
+            f"  {format_size(item.source_size)} → {format_size(item.output_size)}"
+        )
+
+    def _emit_overall_progress(self) -> None:
+        pending_items = [item for item in self._model.items if item.status is QueueItemStatus.READY]
+        current_items = [self._current_item] if self._current_item else []
+        all_items = [*self._processed_items, *current_items, *pending_items]
+        total_weight = sum(_progress_weight(item) for item in all_items)
+        done_weight = sum(_progress_weight(item) for item in self._processed_items)
+        if self._current_item:
+            done_weight += _progress_weight(self._current_item) * self._current_item.progress
+        fraction = done_weight / total_weight if total_weight else 0.0
+        elapsed_seconds = time.monotonic() - self._started_at
+        position = len(self._processed_items) + 1
+        text = f"File {position} of {position + len(pending_items)}"
+        if self._current_item:
+            text += f" · {self._current_item.source_path.name}"
+        if fraction > _MIN_PROGRESS_FOR_ETA:
+            remaining_seconds = elapsed_seconds / fraction - elapsed_seconds
+            text += f" · ETA {format_duration(remaining_seconds)}"
+        self.overall_progress.emit(fraction, text)
+
+    def _finish_queue(self) -> None:
+        done_count = sum(1 for item in self._processed_items if item.status is QueueItemStatus.DONE)
+        failed_count = sum(
+            1 for item in self._processed_items if item.status is QueueItemStatus.FAILED
+        )
+        elapsed = format_duration(time.monotonic() - self._started_at)
+        self.log_message.emit(
+            f"Queue finished in {elapsed}: {done_count} done, {failed_count} failed"
+        )
+        self.overall_progress.emit(0.0 if self._stop_requested else 1.0, "")
+        self.running_changed.emit(False)
+        self.queue_finished.emit(done_count, failed_count)

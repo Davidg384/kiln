@@ -73,21 +73,32 @@ codec. After a file is processed, the **Output** column shows its real size.
 .venv\Scripts\python -m pytest
 ```
 
-`tests/test_job_integration.py` runs real FFmpeg jobs and is skipped when
+`tests/jobs/test_job_integration.py` runs real FFmpeg jobs and is skipped when
 FFmpeg isn't installed.
 
 ### Layout
 
+The package lives in `src/kiln/`, and `tests/` mirrors its sub-packages.
+Everything outside `gui/` is Qt-free.
+
 | Path | What it holds |
 | --- | --- |
-| `kiln/core/` | Qt-free logic |
-| `core/codecs.py` | Encoders, codecs, containers and what they accept |
-| `core/media_info.py` | ffprobe parsing |
-| `core/plan.py` | Decides streams, encoders and filters for one file |
-| `core/commands.py` | Turns plans and track extractions into FFmpeg arguments |
-| `core/estimator.py` | Output-size estimates |
-| `core/job.py` | Runs one queued file: extract, convert, delete the source |
-| `core/runner.py` | FFmpeg process with progress parsing and cancellation |
-| `core/gpu.py`, `core/ffmpeg_tools.py` | Finding FFmpeg and testing NVENC |
-| `kiln/gui/` | PySide6 widgets |
-| `gui/queue_controller.py` | Runs the queue on a worker thread |
+| `settings.py` | User settings and their JSON file |
+| `formatting.py` | Human-readable sizes, durations and size changes |
+| `ffmpeg/executables.py` | Finding FFmpeg and listing its encoders |
+| `ffmpeg/probe.py` | Running ffprobe and parsing its output |
+| `ffmpeg/process.py` | FFmpeg process with progress parsing and cancellation |
+| `ffmpeg/gpu.py` | Detecting an NVIDIA GPU and testing NVENC |
+| `conversion/codecs.py` | Encoders, codecs, containers and what they accept |
+| `conversion/plan.py` | Decides streams, encoders and filters for one file |
+| `conversion/arguments.py` | Turns a conversion plan into FFmpeg arguments |
+| `conversion/track_extraction.py` | Names and FFmpeg arguments for MKV track extraction |
+| `conversion/size_estimate.py` | Output-size estimates |
+| `files/video_scanner.py` | Finding video files in a folder |
+| `files/output_paths.py` | Where outputs are written |
+| `jobs/job.py` | Runs one queued file: extract, convert, delete the source |
+| `jobs/queue_item.py` | State of one file in the queue |
+| `gui/main_window.py` | Main window that wires everything together |
+| `gui/queue/` | Queue table model, progress delegate and the controller that runs it |
+| `gui/widgets/` | Library, queue and settings panels, and the track dialog |
+| `gui/background_tasks.py` | Probing, encoder detection and jobs on worker threads |

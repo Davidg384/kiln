@@ -71,7 +71,11 @@ class MediaInfo:
     @property
     def video_stream(self) -> StreamInfo | None:
         return next(
-            (stream for stream in self.streams if stream.kind == "video" and not stream.is_attached_pic),
+            (
+                stream
+                for stream in self.streams
+                if stream.kind == "video" and not stream.is_attached_pic
+            ),
             None,
         )
 

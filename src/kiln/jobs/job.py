@@ -1,0 +1,248 @@
+"""Processing one queued file: track extraction, conversion and source clean-up."""
+
+import dataclasses
+import threading
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from send2trash import send2trash
+
+from kiln.conversion.arguments import build_conversion_args
+from kiln.conversion.plan import ConversionPlan, PlanError, plan_conversion
+from kiln.conversion.size_estimate import estimate_conversion_size, estimate_extraction_size
+from kiln.conversion.track_extraction import (
+    TrackOutput,
+    build_extraction_args,
+    default_extraction_streams,
+    plan_track_outputs,
+)
+from kiln.ffmpeg.executables import FFmpegTools
+from kiln.ffmpeg.probe import MediaInfo, StreamInfo
+from kiln.ffmpeg.process import FFmpegProgress, run_ffmpeg
+from kiln.files.output_paths import (
+    available_output_path,
+    conversion_output_path,
+    is_same_path,
+    tracks_directory,
+)
+from kiln.settings import EncodeSettings, OutputSettings
+
+_EXTRACTION_PROGRESS_WEIGHT = 0.15
+
+ProgressCallback = Callable[[float, str], None]
+
+
+@dataclass(frozen=True)
+class JobContext:
+    tools: FFmpegTools
+    gpu_encoders: frozenset[str] = frozenset()
+    available_encoders: frozenset[str] | None = None
+
+
+@dataclass(frozen=True)
+class JobRequest:
+    media_info: MediaInfo
+    encode_settings: EncodeSettings
+    output_settings: OutputSettings
+    source_root: Path | None = None
+    selected_tracks: frozenset[int] | None = None
+
+    @property
+    def extracts_tracks(self) -> bool:
+        return self.output_settings.extract_mkv_tracks and self.media_info.is_mkv
+
+    @property
+    def converts(self) -> bool:
+        return not (self.extracts_tracks and self.output_settings.extract_only)
+
+    def extraction_streams(self) -> list[StreamInfo]:
+        if self.selected_tracks is None:
+            return default_extraction_streams(
+                self.media_info, self.output_settings.extract_subtitles
+            )
+        return [
+            stream for stream in self.media_info.streams if stream.index in self.selected_tracks
+        ]
+
+    def plan_conversion(self, context: JobContext) -> ConversionPlan:
+        return plan_conversion(
+            self.media_info,
+            self.encode_settings,
+            context.gpu_encoders,
+            context.available_encoders,
+        )
+
+
+@dataclass(frozen=True)
+class SizeEstimate:
+    size: int | None
+    error: str | None = None
+    warnings: tuple[str, ...] = ()
+
+
+@dataclass
+class JobResult:
+    output_paths: list[Path] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+    error: str | None = None
+    ffmpeg_error_output: str = ""
+    cancelled: bool = False
+    source_deleted: bool = False
+
+    @property
+    def succeeded(self) -> bool:
+        return self.error is None and not self.cancelled
+
+
+@dataclass(frozen=True)
+class _FFmpegStep:
+    label: str
+    args: list[str]
+    output_paths: list[Path]
+    progress_weight: float
+
+
+def estimate_job(request: JobRequest, context: JobContext) -> SizeEstimate:
+    total_size = 0
+    warnings: tuple[str, ...] = ()
+    if request.extracts_tracks:
+        total_size += estimate_extraction_size(request.media_info, request.extraction_streams())
+    if request.converts:
+        try:
+            plan = request.plan_conversion(context)
+        except PlanError as exc:
+            return SizeEstimate(None, str(exc))
+        total_size += estimate_conversion_size(request.media_info, plan)
+        warnings = tuple(plan.warnings)
+    return SizeEstimate(total_size, None, warnings)
+
+
+def _extraction_step(
+    request: JobRequest, context: JobContext, progress_weight: float
+) -> _FFmpegStep | None:
+    streams = request.extraction_streams()
+    if not streams:
+        return None
+    source = request.media_info.path
+    directory = tracks_directory(source, request.source_root, request.output_settings)
+    outputs: list[TrackOutput] = []
+    for track in plan_track_outputs(request.media_info, streams, directory):
+        path = available_output_path(
+            track.path, request.output_settings.overwrite, protected_path=source
+        )
+        outputs.append(dataclasses.replace(track, path=path))
+    args = build_extraction_args(context.tools.ffmpeg_path, request.media_info, outputs)
+    return _FFmpegStep(
+        "Extracting tracks", args, [output.path for output in outputs], progress_weight
+    )
+
+
+def _conversion_step(
+    request: JobRequest, context: JobContext, progress_weight: float, warnings: list[str]
+) -> _FFmpegStep:
+    plan = request.plan_conversion(context)
+    warnings.extend(plan.warnings)
+    source = request.media_info.path
+    output_path = conversion_output_path(
+        source, request.source_root, request.output_settings, plan.container.extension
+    )
+    output_path = available_output_path(
+        output_path, request.output_settings.overwrite, protected_path=source
+    )
+    args = build_conversion_args(context.tools.ffmpeg_path, request.media_info, plan, output_path)
+    label = "Encoding (GPU)" if plan.uses_gpu else "Encoding"
+    return _FFmpegStep(label, args, [output_path], progress_weight)
+
+
+def _plan_steps(request: JobRequest, context: JobContext, warnings: list[str]) -> list[_FFmpegStep]:
+    steps = []
+    extraction_weight = _EXTRACTION_PROGRESS_WEIGHT if request.converts else 1.0
+    if request.extracts_tracks and (step := _extraction_step(request, context, extraction_weight)):
+        steps.append(step)
+    if request.converts:
+        remaining_weight = 1.0 - sum(step.progress_weight for step in steps)
+        steps.append(_conversion_step(request, context, remaining_weight, warnings))
+    return steps
+
+
+def _delete_partial_outputs(paths: list[Path]) -> None:
+    for path in paths:
+        path.unlink(missing_ok=True)
+
+
+def _delete_source(source: Path, output_paths: list[Path], use_recycle_bin: bool) -> None:
+    outputs_missing = not output_paths or any(
+        is_same_path(path, source) or not path.is_file() for path in output_paths
+    )
+    if outputs_missing:
+        raise OSError("outputs are missing, so the source was kept")
+    if use_recycle_bin:
+        send2trash(str(source))
+    else:
+        source.unlink()
+
+
+def _last_error_line(error_output: str, returncode: int) -> str:
+    lines = [line for line in error_output.splitlines() if line.strip()]
+    return lines[-1] if lines else f"FFmpeg exited with code {returncode}"
+
+
+def run_job(
+    request: JobRequest,
+    context: JobContext,
+    on_progress: ProgressCallback,
+    cancel_event: threading.Event,
+) -> JobResult:
+    result = JobResult()
+    try:
+        steps = _plan_steps(request, context, result.warnings)
+    except PlanError as exc:
+        result.error = str(exc)
+        return result
+    if not steps:
+        result.error = "No tracks selected to extract"
+        return result
+
+    duration = request.media_info.duration
+    completed_weight = 0.0
+    for step in steps:
+        for path in step.output_paths:
+            path.parent.mkdir(parents=True, exist_ok=True)
+
+        def report_step_progress(
+            progress: FFmpegProgress,
+            step: _FFmpegStep = step,
+            weight_before_step: float = completed_weight,
+        ) -> None:
+            step_fraction = min(1.0, progress.seconds / duration) if duration else 0.0
+            speed_text = f" · {progress.speed:.2f}×" if progress.speed else ""
+            on_progress(
+                weight_before_step + step.progress_weight * step_fraction,
+                f"{step.label}{speed_text}",
+            )
+
+        on_progress(completed_weight, step.label)
+        run_result = run_ffmpeg(step.args, report_step_progress, cancel_event)
+        if not run_result.succeeded:
+            _delete_partial_outputs(step.output_paths)
+            result.cancelled = run_result.cancelled
+            if not run_result.cancelled:
+                result.error = _last_error_line(run_result.error_output, run_result.returncode)
+            result.ffmpeg_error_output = run_result.error_output
+            return result
+        result.output_paths.extend(step.output_paths)
+        completed_weight += step.progress_weight
+
+    on_progress(1.0, "Done")
+    if request.output_settings.delete_source:
+        try:
+            _delete_source(
+                request.media_info.path,
+                result.output_paths,
+                request.output_settings.use_recycle_bin,
+            )
+            result.source_deleted = True
+        except OSError as exc:
+            result.warnings.append(f"Could not delete the source file: {exc}")
+    return result
