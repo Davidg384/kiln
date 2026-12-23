@@ -3,6 +3,7 @@ from pathlib import Path
 from kiln.files.output_paths import (
     available_output_path,
     conversion_output_path,
+    dash_output_directory,
     output_directory,
     tracks_directory,
 )
@@ -33,6 +34,13 @@ def test_output_never_targets_the_source(tmp_path: Path) -> None:
 def test_tracks_folder(tmp_path: Path) -> None:
     source = tmp_path / "movie.mkv"
     assert tracks_directory(source, None, OutputSettings()) == tmp_path / "movie tracks"
+
+
+def test_dash_folder_drops_trailing_dots_and_spaces(tmp_path: Path) -> None:
+    source = tmp_path / "09 - My Precious....mkv"
+    settings = OutputSettings(filename_suffix="")
+    assert dash_output_directory(source, None, settings) == tmp_path / "09 - My Precious"
+    assert dash_output_directory(tmp_path / "... .mkv", None, settings) == tmp_path / "_"
 
 
 def test_available_output_path_numbers_existing_files(tmp_path: Path) -> None:

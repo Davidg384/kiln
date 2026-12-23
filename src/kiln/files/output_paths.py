@@ -35,9 +35,14 @@ def conversion_output_path(
     return path
 
 
+def _folder_name(name: str) -> str:
+    """``name`` without the trailing dots and spaces Windows drops from folder names."""
+    return name.rstrip(". ") or "_"
+
+
 def dash_output_directory(source: Path, source_root: Path | None, settings: OutputSettings) -> Path:
     directory = output_directory(source, source_root, settings)
-    return directory / f"{source.stem}{settings.filename_suffix}"
+    return directory / _folder_name(f"{source.stem}{settings.filename_suffix}")
 
 
 def tracks_directory(source: Path, source_root: Path | None, settings: OutputSettings) -> Path:
