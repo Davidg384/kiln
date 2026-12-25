@@ -194,6 +194,18 @@ def test_plan_lists_subtitles_read_with_ocr_in_stream_order() -> None:
     assert after_ocr.warnings == []
 
 
+def test_plan_leaves_out_subtitles_ocr_found_empty() -> None:
+    media_info = _episode(video_stream(0), _aac(), _image_subtitle(2), subtitle_stream(3))
+    decision = decide(media_info, SETTINGS, frozenset({"eng"}))
+
+    plan = plan_bflix_conversion(media_info, SETTINGS, decision, encodes_video=False, ocr_files={})
+
+    assert [subtitle.stream.index for subtitle in plan.subtitles] == [3]
+    assert plan.warnings == [
+        "1 image-based subtitle track(s) had no subtitles in them to read and were left out."
+    ]
+
+
 def test_a_second_video_track_is_left_out_with_a_warning() -> None:
     media_info = _episode(video_stream(0), _aac(), video_stream(2, codec="mjpeg"))
     decision = decide(media_info, SETTINGS)
@@ -201,22 +213,20 @@ def test_a_second_video_track_is_left_out_with_a_warning() -> None:
     assert decision.left_out_warning is not None and "#2" in decision.left_out_warning
 
 
-def test_aac_is_copied_and_other_audio_is_encoded_keeping_its_channels() -> None:
+def test_aac_is_copied_and_other_audio_is_encoded_in_layouts_browsers_play() -> None:
     media_info = _episode(
         video_stream(0),
         _aac(1),
         audio_stream(2, codec="ac3", channels=6),
         audio_stream(3, codec="truehd", channels=8),
-        audio_stream(4, codec="pcm_s24le", channels=10),
     )
     plan = plan_bflix_conversion(media_info, SETTINGS, decide(media_info, SETTINGS), False)
-    copied, surround, seven_one, too_many = plan.audio
+    copied, surround, seven_one = plan.audio
     assert copied.is_copy
-    assert surround.codec is not None and surround.codec.key == "aac"
-    assert surround.codec.channel_layouts is None
-    assert surround.bit_rate == 480_000
-    assert seven_one.codec is not None and seven_one.codec.channel_layouts is None
-    assert too_many.codec is not None and too_many.codec.channel_layouts == "7.1"
+    for encoded in (surround, seven_one):
+        assert encoded.codec is not None and encoded.codec.key == "aac"
+        assert encoded.codec.channel_layouts == "5.1|5.0|4.0|3.0|stereo|mono"
+        assert encoded.bit_rate == 480_000
 
 
 @pytest.mark.parametrize("form", ["mp4", "dash"])

@@ -47,6 +47,14 @@ def test_maps_streams_in_plan_order(movie: MediaInfo) -> None:
     assert _value_after(args, "-c:s:0") == "mov_text"
 
 
+def test_aac_is_kept_to_channel_layouts_browsers_decode(movie: MediaInfo) -> None:
+    args = _conversion_args(movie, EncodeSettings(container="dash", video_codec="h264"))
+    assert _value_after(args, "-c:a:0") == "aac"
+    assert _value_after(args, "-filter:a:0") == (
+        "aformat=channel_layouts=5.1|5.0|4.0|3.0|stereo|mono"
+    )
+
+
 def test_cpu_av1_command_has_no_hwaccel(movie: MediaInfo) -> None:
     args = _conversion_args(
         movie, EncodeSettings(container="mkv", video_codec="svt-av1", resolution="720")

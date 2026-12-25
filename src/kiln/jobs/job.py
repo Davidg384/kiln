@@ -440,6 +440,15 @@ def _size_on_disk(step: _FFmpegStep) -> int:
     return sum(path.stat().st_size for path in written_files)
 
 
+def _keep_source_reason(prepared: PreparedConversion, settings: OutputSettings) -> str | None:
+    reasons = [
+        reason
+        for reason in prepared.keep_source_reasons
+        if not (reason == OCR_REASON and settings.delete_source_after_ocr)
+    ]
+    return " and ".join(reasons) or None
+
+
 def _delete_source(source: Path, output_paths: list[Path], use_recycle_bin: bool) -> None:
     outputs_missing = not output_paths or any(
         is_same_path(path, source) or not path.is_file() for path in output_paths
@@ -517,7 +526,7 @@ def _read_subtitles_before_conversion(
     ocr_folder, ocr_files = read
     return PreparedConversion(
         request.plan_conversion(context, ocr_files),
-        keep_source_reason=OCR_REASON,
+        keep_source_reasons=(OCR_REASON,),
         progress_used=OCR_PROGRESS_WEIGHT,
         ocr_folder=ocr_folder,
     )
@@ -629,8 +638,9 @@ def _run_steps(
         if warning:
             result.warnings.append(warning)
     on_progress(1.0, "Done")
-    if request.output_settings.delete_source and prepared.keep_source_reason:
-        result.source_kept_reason = prepared.keep_source_reason
+    keep_source_reason = _keep_source_reason(prepared, request.output_settings)
+    if request.output_settings.delete_source and keep_source_reason:
+        result.source_kept_reason = keep_source_reason
         result.warnings.append(f"The source file was kept because {result.source_kept_reason}")
     elif request.output_settings.delete_source:
         try:

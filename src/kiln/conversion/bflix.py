@@ -15,12 +15,14 @@ from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 
-from kiln.conversion.codecs import AUDIO_CODECS, TEXT_SUBTITLE_CODECS, AudioCodec
+from kiln.conversion.codecs import AUDIO_CODECS, TEXT_SUBTITLE_CODECS
 from kiln.conversion.plan import (
     AudioPlan,
     ConversionPlan,
     SubtitlePlan,
     changes_size_or_frame_rate,
+    empty_subtitles_warning,
+    found_empty_by_ocr,
     plan_conversion,
 )
 from kiln.ffmpeg.probe import MediaInfo, StreamInfo
@@ -42,8 +44,6 @@ _PLAYABLE_PIXEL_FORMATS = {
 _CODEC_NAMES = {"h264": "H.264", "hevc": "HEVC", "av1": "AV1", "mpeg4": "MPEG-4"}
 _AV1_CODEC_KEY = "svt-av1"
 _AAC = AUDIO_CODECS["aac"]
-_AAC_DOWNMIXED_TO_7_1 = dataclasses.replace(_AAC, channel_layouts="7.1")
-_MAX_AAC_CHANNELS = 8
 
 
 class VideoAction(Enum):
@@ -192,8 +192,7 @@ def sample_windows(duration: float) -> list[SampleWindow]:
 def _audio_plan(stream: StreamInfo, settings: EncodeSettings) -> AudioPlan:
     if stream.codec == "aac":
         return AudioPlan(stream, None, stream.bit_rate)
-    codec: AudioCodec = _AAC_DOWNMIXED_TO_7_1 if stream.channels > _MAX_AAC_CHANNELS else _AAC
-    return AudioPlan(stream, codec, codec.bitrate_for(settings.audio_bitrate_kbps, stream.channels))
+    return AudioPlan(stream, _AAC, _AAC.bitrate_for(settings.audio_bitrate_kbps, stream.channels))
 
 
 def plan_bflix_conversion(
@@ -207,8 +206,9 @@ def plan_bflix_conversion(
 ) -> ConversionPlan:
     """The conversion that the decision and the size check's verdict add up to.
 
-    ``ocr_files`` holds the WebVTT files read from image subtitles, by stream index. Without
-    it, the image subtitles that OCR will read are planned without a file yet.
+    ``ocr_files`` holds the WebVTT files read from image subtitles, by stream index; a track
+    OCR found empty has none and is left out. Without it, the image subtitles that OCR will
+    read are planned without a file yet.
     """
     video_settings = dataclasses.replace(
         settings,
@@ -223,13 +223,19 @@ def plan_bflix_conversion(
     plan = plan_conversion(media_info, video_settings, gpu_encoders, available_encoders)
     audio = [_audio_plan(stream, settings) for stream in media_info.audio_streams]
     subtitles = [SubtitlePlan(stream, "webvtt") for stream in text_subtitles(media_info)]
+    empty = []
     for stream in decision.ocr_subtitles:
-        text_file = (ocr_files or {}).get(stream.index)
-        subtitles.append(SubtitlePlan(stream, "webvtt", text_file))
+        if found_empty_by_ocr(stream, ocr_files):
+            empty.append(stream)
+        else:
+            text_file = (ocr_files or {}).get(stream.index)
+            subtitles.append(SubtitlePlan(stream, "webvtt", text_file))
     subtitles.sort(key=lambda subtitle: subtitle.stream.index)
     warnings = list(plan.warnings)
     if decision.left_out_warning:
         warnings.append(decision.left_out_warning)
+    if empty:
+        warnings.append(empty_subtitles_warning(empty))
     return dataclasses.replace(plan, audio=audio, subtitles=subtitles, warnings=warnings)
 
 

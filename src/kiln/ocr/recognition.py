@@ -21,8 +21,20 @@ from kiln.ffmpeg.process import kill_when_cancelled
 from kiln.ocr.tools import OcrTools, tesseract_language
 
 _OCR_PROGRESS = re.compile(r"OCR\s+(\d+)\s*/\s*(\d+)")
+_NO_SUBTITLES = re.compile(r"No \w+ subtitles in")
 _OUTPUT_TAIL_LINES = 20
 _BYTE_ORDER_MARK = "\ufeff"
+# Subtitle Edit's fixes for misread letters, such as "|" for "I"; its other fixes would join
+# lines, add full stops and move timings.
+OCR_FIX_RULES = (
+    "FixCommonOcrErrors",
+    "FixUppercaseIInsideWords",
+    "FixAloneLowercaseIToUppercaseI",
+    "FixMisreadQuotes",
+    "FixDoubleApostrophes",
+    "FixUnneededSpaces",
+    "FixMissingSpaces",
+)
 
 
 @dataclass(frozen=True)
@@ -34,6 +46,11 @@ class SeconvRunResult:
     @property
     def succeeded(self) -> bool:
         return self.returncode == 0 and not self.cancelled
+
+    @property
+    def found_no_subtitles(self) -> bool:
+        """Whether seconv failed because the track holds no subtitle pictures."""
+        return not self.succeeded and bool(_NO_SUBTITLES.search(self.output))
 
     def problem(self) -> str:
         lines = [line.strip(" •│") for line in self.output.splitlines()]
@@ -49,7 +66,7 @@ def track_copy(stream: StreamInfo, folder: Path) -> TrackOutput:
 def build_seconv_args(
     tools: OcrTools, track_file: Path, language: str, output_path: Path
 ) -> list[str]:
-    return [
+    args = [
         tools.seconv_path,
         str(track_file),
         "webvtt",
@@ -58,7 +75,11 @@ def build_seconv_args(
         f"--output-folder:{output_path.parent}",
         f"--output-filename:{output_path.name}",
         "--overwrite",
+        f"--fix-common-errors-rules:{','.join(OCR_FIX_RULES)}",
     ]
+    if tools.word_list_folder:
+        args.append(f"--dictionary-folder:{tools.word_list_folder}")
+    return args
 
 
 def _environment_with_tesseract(tools: OcrTools) -> dict[str, str]:

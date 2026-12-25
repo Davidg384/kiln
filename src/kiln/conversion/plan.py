@@ -263,13 +263,25 @@ def _left_out_subtitles_warning(
     return warning
 
 
+def found_empty_by_ocr(stream: StreamInfo, ocr_files: dict[int, Path] | None) -> bool:
+    """Whether OCR has run and found no subtitle pictures in ``stream`` to read."""
+    return ocr_files is not None and stream.index not in ocr_files
+
+
+def empty_subtitles_warning(streams: list[StreamInfo]) -> str:
+    return (
+        f"{len(streams)} image-based subtitle track(s) had no subtitles in them to read "
+        "and were left out."
+    )
+
+
 def _plan_subtitles(
     media_info: MediaInfo,
     settings: EncodeSettings,
     container: Container,
     warnings: list[str],
     ocr_languages: frozenset[str] | None,
-    ocr_files: dict[int, Path],
+    ocr_files: dict[int, Path] | None,
 ) -> list[SubtitlePlan]:
     streams = media_info.subtitle_streams
     if not settings.keep_subtitles or not streams:
@@ -280,6 +292,7 @@ def _plan_subtitles(
         return []
     plans = []
     left_out = []
+    empty = []
     for stream in streams:
         if container.keeps_image_subtitles:
             plans.append(SubtitlePlan(stream, "srt" if stream.codec == "mov_text" else "copy"))
@@ -288,11 +301,17 @@ def _plan_subtitles(
                 SubtitlePlan(stream, "copy" if stream.codec == target_codec else target_codec)
             )
         elif can_read_with_ocr(stream, ocr_languages):
-            plans.append(SubtitlePlan(stream, target_codec, ocr_files.get(stream.index)))
+            if found_empty_by_ocr(stream, ocr_files):
+                empty.append(stream)
+            else:
+                text_file = (ocr_files or {}).get(stream.index)
+                plans.append(SubtitlePlan(stream, target_codec, text_file))
         else:
             left_out.append(stream)
     if left_out:
         warnings.append(_left_out_subtitles_warning(left_out, container, ocr_languages))
+    if empty:
+        warnings.append(empty_subtitles_warning(empty))
     return plans
 
 
@@ -307,15 +326,14 @@ def plan_conversion(
     """Work out streams, encoders and filters; ``available_encoders`` limits CPU encoders.
 
     Image subtitles that a container can't hold become text when ``ocr_languages``, Tesseract's,
-    include theirs. ``ocr_files`` holds the WebVTT files OCR read them into, by stream index.
+    include theirs. ``ocr_files`` holds the WebVTT files OCR read them into, by stream index;
+    a track OCR found empty has none and is left out. Without it they are planned without files.
     """
     container = CONTAINERS[settings.container]
     warnings: list[str] = []
     video = _plan_video(media_info, settings, container, gpu_encoders, available_encoders, warnings)
     audio = _plan_audio(media_info, settings, container, warnings)
-    subtitles = _plan_subtitles(
-        media_info, settings, container, warnings, ocr_languages, ocr_files or {}
-    )
+    subtitles = _plan_subtitles(media_info, settings, container, warnings, ocr_languages, ocr_files)
     if video is None and not audio:
         raise PlanError("Nothing to convert: the file has no usable video or audio streams")
     return ConversionPlan(container, video, audio, subtitles, warnings)

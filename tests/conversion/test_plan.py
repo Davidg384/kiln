@@ -153,6 +153,14 @@ def test_image_subtitles_become_text_when_ocr_reads_their_language(
     assert not any("image-based" in warning for warning in read.warnings)
 
 
+def test_image_subtitles_ocr_found_empty_are_left_out(movie: MediaInfo) -> None:
+    settings = EncodeSettings(container="dash", video_codec="h264")
+    plan = plan_conversion(movie, settings, ocr_languages=frozenset({"eng"}), ocr_files={})
+
+    assert [subtitle.stream.index for subtitle in plan.subtitles] == [3]
+    assert "1 image-based subtitle track(s) had no subtitles in them" in plan.warnings[-1]
+
+
 def test_mkv_keeps_image_subtitles_without_ocr(movie: MediaInfo) -> None:
     plan = plan_conversion(
         movie, EncodeSettings(container="mkv", video_codec="h264"), ocr_languages=frozenset({"eng"})

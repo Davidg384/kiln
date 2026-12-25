@@ -1,6 +1,7 @@
 from pathlib import Path
 
 from kiln.ocr.recognition import (
+    OCR_FIX_RULES,
     SeconvRunResult,
     build_seconv_args,
     ocr_progress,
@@ -26,7 +27,20 @@ def test_seconv_reads_one_track_in_its_language_into_the_named_file() -> None:
         f"--output-folder:{output.parent}",
         "--output-filename:subtitle-3.vtt",
         "--overwrite",
+        f"--fix-common-errors-rules:{','.join(OCR_FIX_RULES)}",
     ]
+
+
+def test_seconv_fixes_misread_letters_with_the_word_lists_when_installed() -> None:
+    tools = OcrTools("seconv", "tesseract", frozenset({"eng"}), "C:/Kiln/OcrWordLists")
+    args = build_seconv_args(tools, Path("track-3.mkv"), "eng", Path("subtitle-3.vtt"))
+
+    assert args[-2] == f"--fix-common-errors-rules:{','.join(OCR_FIX_RULES)}"
+    assert args[-1] == "--dictionary-folder:C:/Kiln/OcrWordLists"
+    assert "FixCommonOcrErrors" in OCR_FIX_RULES
+    assert (
+        "FixShortLines" not in OCR_FIX_RULES and "FixMissingPeriodsAtEndOfLine" not in OCR_FIX_RULES
+    )
 
 
 def test_each_image_track_is_copied_into_a_matroska_file_of_its_own() -> None:
@@ -45,6 +59,16 @@ def test_problem_is_the_last_line_with_a_message() -> None:
     output = "┌────┐\n│ • Language 'jpn' not found │\n└────┘\n"
     assert SeconvRunResult(1, False, output).problem() == "Language 'jpn' not found"
     assert SeconvRunResult(2, False, "").problem() == "seconv exited with code 2"
+
+
+def test_a_track_without_subtitle_pictures_is_recognised() -> None:
+    output = (
+        "Warning: PGS OCR failed on MKV track #1: No PGS subtitles in MKV track #1.\n"
+        " error: No subtitle tracks matched in Matroska file: track-4.mkv\n"
+    )
+    assert SeconvRunResult(1, False, output).found_no_subtitles
+    assert not SeconvRunResult(1, False, "Tesseract not found\n").found_no_subtitles
+    assert not SeconvRunResult(0, False, output).found_no_subtitles
 
 
 def test_tidy_webvtt_drops_the_byte_order_mark_and_ends_with_a_newline(tmp_path: Path) -> None:

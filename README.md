@@ -56,7 +56,8 @@ uses FFmpeg for the encoding and PySide6 (Qt) for the interface.
 - **Source files are kept** unless you choose, under **After processing**, to
   move them to the Recycle Bin or delete them permanently after success. A source
   is only removed when every output was written. A DASH export whose manifest
-  can't be finished counts as failed.
+  can't be finished counts as failed. A source whose subtitles were read with
+  OCR is kept unless you also tick **Even when subtitles were read with OCR**.
 
 Settings are saved to `%APPDATA%\Kiln\settings.json`.
 
@@ -77,8 +78,8 @@ video is encoded.
 | Any other video (HEVC, 10-bit H.264, MPEG-4, …) | Encoded to AV1, with a warning if it comes out larger |
 | A resolution or frame-rate change | Encoded to AV1 |
 | AAC audio | Copied |
-| Other audio | Encoded to AAC, keeping up to 7.1 channels |
-| Image subtitles (DVD VobSub, Blu-ray PGS), with [OCR](#image-subtitles-and-ocr) set up for their language | Read as text into WebVTT, and the source is kept |
+| Other audio | Encoded to AAC, keeping up to 5.1 channels; more are downmixed to 5.1, which browsers can play |
+| Image subtitles (DVD VobSub, Blu-ray PGS), with [OCR](#image-subtitles-and-ocr) set up for their language | Read as text into WebVTT, and the source is kept unless you choose otherwise |
 | Other image subtitles beside subtitles Kiln can export | Left out with a warning, and the source is kept |
 | Only image subtitles that can't be read | Skipped: nothing is written and the source is left alone |
 | A plain MP4 that Bflix already plays, index first | Skipped as **Already fine** |
@@ -94,8 +95,9 @@ large folders still load quickly. It shows as "Checking size", can be stopped,
 and deletes its samples. The queue shows the outcome, such as "Copied video:
 AV1 would save only 4%".
 
-When a track is left out or subtitles were read with OCR, the source is kept
-even if **After processing** is set to remove sources. Choose an output folder:
+When a track is left out, the source is kept even if **After processing** is
+set to remove sources. So is a source whose subtitles were read with OCR, unless
+**Even when subtitles were read with OCR** is ticked. Choose an output folder:
 next to the source, Bflix would list the
 original and the export as two episodes. If the output would have the source's
 own name, it gets a `_converted` suffix instead.
@@ -113,14 +115,18 @@ as they are.
 1. FFmpeg copies the image tracks out of the source, each into a file of its
    own, so their cues keep the source's timeline.
 2. seconv reads each one with Tesseract, in the track's language (English when
-   the track has none), and writes WebVTT.
+   the track has none), and writes WebVTT. It then fixes common OCR mistakes,
+   such as `|` read for `I`, using Subtitle Edit's word lists for the language
+   when they are installed. Only fixes to misread letters, words and spaces are
+   made: line breaks, punctuation and timings stay as read.
 3. The WebVTT files go into the output like any other subtitle track: as files
    beside a DASH manifest, or as text tracks in an MP4, MOV, M4V or WebM, with
    the track's language, title and default or forced flag.
 
 This shows as "Reading subtitles (OCR)" and can be stopped. OCR can misread
-text, so the source is always kept, and a track it can't read fails the job.
-A track whose language Tesseract has no data for is left out with a warning
+text, so the source is kept unless you tick **Even when subtitles were read with
+OCR** under **After processing**. A track it can't read fails the job, and a
+track with no subtitle pictures in it is left out with a warning. A track whose language Tesseract has no data for is left out with a warning
 that names the language. The log says at start-up whether OCR is set up and
 which languages Tesseract has.
 
@@ -135,6 +141,13 @@ To set it up by hand on Windows:
   [Subtitle Edit releases](https://github.com/SubtitleEdit/subtitleedit/releases)
   and unzip it into `C:\Program Files\SeConv`. The Subtitle Edit installer
   doesn't include it.
+
+The word lists go in `%LOCALAPPDATA%\Kiln\OcrWordLists` (Windows) or
+`~/.local/share/kiln/OcrWordLists`: `<language>_OCRFixReplaceList.xml` and
+`names.xml` from Subtitle Edit's
+[Dictionaries](https://github.com/SubtitleEdit/subtitleedit/tree/main/Dictionaries)
+folder, and `en_US.aff` and `en_US.dic` for English. Without them, few mistakes
+are fixed.
 
 Kiln looks for seconv on `PATH`, in `SeConv` or `Subtitle Edit` folders under
 `Program Files`, `%LOCALAPPDATA%\Programs` and `C:\`, in
@@ -259,7 +272,9 @@ root). It:
    Japanese subtitles. They come from
    [tessdata_fast](https://github.com/tesseract-ocr/tessdata_fast); copying them
    into Tesseract's folder can need an administrator prompt or `sudo`.
-5. Offers a desktop shortcut with Kiln's icon that runs the start script. On
+5. Offers to download Subtitle Edit's word lists that fix common OCR mistakes,
+   for each language Tesseract reads that has them.
+6. Offers a desktop shortcut with Kiln's icon that runs the start script. On
    Linux the shortcut is a `kiln.desktop` file on the desktop; on macOS it is a
    small `Kiln.app`.
 
@@ -328,7 +343,7 @@ and on every push to `main` (`.github/workflows/ci.yml`).
 
 `install.cmd`, `install.sh`, `start-kiln.cmd` and `start-kiln.sh` are in the project
 folder; the installers run `packaging/install_tools.py` to install FFmpeg, Tesseract,
-seconv and Tesseract languages. `packaging/icons/` holds the shortcut icons (`.ico`, `.png`, `.icns`); after
+seconv, Tesseract languages and OCR word lists. `packaging/icons/` holds the shortcut icons (`.ico`, `.png`, `.icns`); after
 changing `kiln.svg`, run `python packaging/make_icons.py` to render them again.
 
 The package lives in `src/kiln/`, and `tests/` mirrors its sub-packages.
@@ -359,7 +374,7 @@ Everything outside `gui/` is Qt-free.
 | `jobs/bflix_job.py` | The Bflix steps before converting: decide, check the size, OCR, skip |
 | `jobs/size_check.py` | Encoding size check samples and comparing them with the source |
 | `jobs/subtitle_ocr.py` | The OCR step: copying image subtitle tracks out and reading each one |
-| `ocr/tools.py` | Finding seconv and Tesseract, and Tesseract's languages |
+| `ocr/tools.py` | Finding seconv, Tesseract, Tesseract's languages and the OCR word lists |
 | `ocr/recognition.py` | Running seconv on one track and tidying its WebVTT |
 | `jobs/queue_item.py` | State of one file in the queue |
 | `gui/main_window.py` | Main window that wires everything together |

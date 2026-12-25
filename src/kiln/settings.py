@@ -48,6 +48,7 @@ class OutputSettings:
     overwrite: bool = False
     delete_source: bool = False
     use_recycle_bin: bool = True
+    delete_source_after_ocr: bool = False
     extract_mkv_tracks: bool = False
     extract_subtitles: bool = False
     extract_only: bool = False

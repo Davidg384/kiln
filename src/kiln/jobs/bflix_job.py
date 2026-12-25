@@ -40,7 +40,7 @@ class PreparedConversion:
     plan: ConversionPlan | None = None
     skip_reason: str | None = None
     outcome: str | None = None
-    keep_source_reason: str | None = None
+    keep_source_reasons: tuple[str, ...] = ()
     progress_used: float = 0.0
     cancelled: bool = False
     checks_output_size: bool = False
@@ -59,13 +59,13 @@ def _size_check_weight(duration: float) -> float:
     return checked / (checked + duration)
 
 
-def _keep_source_reason(decision: BflixDecision) -> str | None:
+def _keep_source_reasons(decision: BflixDecision) -> tuple[str, ...]:
     reasons = []
     if decision.left_out:
         reasons.append(LEFT_OUT_TRACKS_REASON)
     if decision.ocr_subtitles:
         reasons.append(OCR_REASON)
-    return " and ".join(reasons) or None
+    return tuple(reasons)
 
 
 def choose_bflix_conversion(
@@ -150,7 +150,7 @@ def choose_bflix_conversion(
     return PreparedConversion(
         plan(encodes_video, ocr_files),
         outcome=outcome,
-        keep_source_reason=_keep_source_reason(decision),
+        keep_source_reasons=_keep_source_reasons(decision),
         progress_used=progress_used,
         checks_output_size=checks_output_size,
         ocr_folder=ocr_folder,

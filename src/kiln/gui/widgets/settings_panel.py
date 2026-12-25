@@ -311,6 +311,10 @@ class SettingsPanel(QScrollArea):
             self.source_action_combo.addItem(label, key)
         row.addWidget(self.source_action_combo, 1)
         layout.addLayout(row)
+        self.delete_source_after_ocr = QCheckBox(
+            "Even when subtitles were read with OCR, which can misread text"
+        )
+        layout.addWidget(self.delete_source_after_ocr)
 
     def _load_settings(self, settings: AppSettings) -> None:
         encode, output = settings.encode, settings.output
@@ -343,6 +347,7 @@ class SettingsPanel(QScrollArea):
         if output.delete_source:
             source_action = RECYCLE_SOURCE if output.use_recycle_bin else DELETE_SOURCE
         self.source_action_combo.setCurrentIndex(self.source_action_combo.findData(source_action))
+        self.delete_source_after_ocr.setChecked(output.delete_source_after_ocr)
 
     def encode_settings(self) -> EncodeSettings:
         return EncodeSettings(
@@ -371,6 +376,7 @@ class SettingsPanel(QScrollArea):
             overwrite=self.overwrite.isChecked(),
             delete_source=self.source_action_combo.currentData() != KEEP_SOURCE,
             use_recycle_bin=self.source_action_combo.currentData() != DELETE_SOURCE,
+            delete_source_after_ocr=self.delete_source_after_ocr.isChecked(),
             extract_mkv_tracks=self.extract_tracks.isChecked(),
             extract_subtitles=self.extract_subtitles.isChecked(),
             extract_only=self.extract_only.isChecked(),
@@ -426,6 +432,7 @@ class SettingsPanel(QScrollArea):
             self.preserve_structure,
             self.overwrite,
             self.output_to_custom_folder,
+            self.delete_source_after_ocr,
         ):
             toggle.toggled.connect(self._on_setting_changed)
         self.use_gpu.clicked.connect(self._on_use_gpu_clicked)
@@ -551,6 +558,9 @@ class SettingsPanel(QScrollArea):
         self.output_folder_edit.setEnabled(uses_custom_folder)
         self.browse_output_button.setEnabled(uses_custom_folder)
         self.preserve_structure.setEnabled(uses_custom_folder)
+        self.delete_source_after_ocr.setEnabled(
+            self.source_action_combo.currentData() != KEEP_SOURCE
+        )
 
     def _refresh_compression_controls(
         self, codec: VideoCodec, encoder: EncoderProfile | None

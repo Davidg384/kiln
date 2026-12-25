@@ -88,3 +88,32 @@ def test_winget_installs_one_package_per_command_without_sudo(
     assert install_tools.install_packages(winget, ("A.One", "B.Two"))
     assert [command[0] for command in commands] == ["winget", "winget"]
     assert [command[-1] for command in commands] == ["A.One", "B.Two"]
+
+
+def test_word_lists_for_each_language() -> None:
+    assert install_tools.word_list_names("eng") == [
+        "eng_OCRFixReplaceList.xml",
+        "en_US.aff",
+        "en_US.dic",
+    ]
+    assert install_tools.word_list_names("fra") == ["fra_OCRFixReplaceList.xml"]
+
+
+def test_word_lists_skip_languages_subtitle_edit_has_none_for(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    downloaded: list[str] = []
+
+    def download(url: str, destination: Path) -> None:
+        if "jpn" in url:
+            raise install_tools.urllib.error.HTTPError(url, 404, "Not Found", {}, None)
+        downloaded.append(destination.name)
+        destination.write_text("<list/>", encoding="utf-8")
+
+    monkeypatch.setattr(install_tools, "_download", download)
+    monkeypatch.setattr(install_tools, "user_word_list_directory", lambda: tmp_path / "lists")
+    install_tools.install_word_lists(["eng", "jpn"])
+
+    assert sorted(downloaded) == sorted(["names.xml", *install_tools.word_list_names("eng")])
+    assert sorted(path.name for path in (tmp_path / "lists").iterdir()) == sorted(downloaded)
+    assert install_tools.missing_word_lists(["eng"], tmp_path / "lists") == []

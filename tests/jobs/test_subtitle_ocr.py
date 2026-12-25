@@ -99,6 +99,14 @@ def test_a_track_seconv_cannot_read_is_an_error(
         _read(tmp_path)
 
 
+def test_a_track_without_subtitle_pictures_gets_no_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    empty = SeconvRunResult(1, False, "Warning: No PGS subtitles in MKV track #1.\n")
+    FakePrograms(monkeypatch, seconv=empty)
+    assert _read(tmp_path) == {}
+
+
 def test_output_that_is_not_webvtt_is_an_error(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

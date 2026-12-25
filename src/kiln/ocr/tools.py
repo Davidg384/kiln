@@ -48,6 +48,7 @@ class OcrTools:
     seconv_path: str
     tesseract_path: str
     languages: frozenset[str] = frozenset()
+    word_list_folder: str | None = None
 
     def summary(self) -> str:
         languages = ", ".join(sorted(self.languages)) or "no languages"
@@ -109,6 +110,13 @@ def user_seconv_directory() -> Path:
     return Path.home() / ".local" / "share" / "kiln" / "SeConv"
 
 
+def user_word_list_directory() -> Path:
+    """Where Kiln's installer puts Subtitle Edit's lists of common OCR mistakes."""
+    if local_app_data := os.environ.get("LOCALAPPDATA"):
+        return Path(local_app_data) / "Kiln" / "OcrWordLists"
+    return Path.home() / ".local" / "share" / "kiln" / "OcrWordLists"
+
+
 def _find_program(name: str, custom_directory: str, *folder_names: str) -> str | None:
     if custom_directory and (Path(custom_directory) / name).is_file():
         return str(Path(custom_directory) / name)
@@ -166,4 +174,10 @@ def locate_ocr_tools(custom_directory: str = "") -> OcrTools | None:
     tesseract_path = find_tesseract(seconv_path)
     if tesseract_path is None:
         return None
-    return OcrTools(seconv_path, tesseract_path, installed_languages(tesseract_path))
+    word_lists = user_word_list_directory()
+    return OcrTools(
+        seconv_path,
+        tesseract_path,
+        installed_languages(tesseract_path),
+        str(word_lists) if word_lists.is_dir() else None,
+    )

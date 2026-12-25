@@ -30,10 +30,17 @@ from kiln.ocr.tools import (
     tessdata_directory,
     tesseract_language,
     user_seconv_directory,
+    user_word_list_directory,
 )
 
 SECONV_RELEASE_URL = "https://api.github.com/repos/SubtitleEdit/subtitleedit/releases/latest"
 TESSDATA_URL = "https://github.com/tesseract-ocr/tessdata_fast/raw/main/{language}.traineddata"
+WORD_LIST_URL = (
+    "https://raw.githubusercontent.com/SubtitleEdit/subtitleedit/main/Dictionaries/{name}"
+)
+SHARED_WORD_LISTS = ("names.xml",)
+# Subtitle Edit has a spelling dictionary only for English, which catches a few more mistakes.
+SPELLING_DICTIONARIES = {"eng": ("en_US.aff", "en_US.dic")}
 _USER_AGENT = "kiln-installer"
 _LANGUAGE_CODE = re.compile(r"^[a-z]{3}(_[a-z]+)?$")
 
@@ -270,6 +277,43 @@ def offer_languages(tesseract_path: str) -> None:
             install_language(tesseract_path, language)
 
 
+def word_list_names(language: str) -> list[str]:
+    """Subtitle Edit's files that fix OCR mistakes in ``language``, a Tesseract code."""
+    return [f"{language}_OCRFixReplaceList.xml", *SPELLING_DICTIONARIES.get(language, ())]
+
+
+def missing_word_lists(languages: list[str], folder: Path) -> list[str]:
+    names = [*SHARED_WORD_LISTS, *(name for lang in languages for name in word_list_names(lang))]
+    return [name for name in names if not (folder / name).is_file()]
+
+
+def install_word_lists(languages: list[str]) -> None:
+    """Download the lists, skipping languages Subtitle Edit has none for."""
+    folder = user_word_list_directory()
+    folder.mkdir(parents=True, exist_ok=True)
+    for name in missing_word_lists(languages, folder):
+        try:
+            _download(WORD_LIST_URL.format(name=name), folder / name)
+        except urllib.error.HTTPError as exc:
+            (folder / name).unlink(missing_ok=True)
+            if exc.code != 404:
+                print(f"Could not download {name}: {exc}")
+        except (OSError, urllib.error.URLError) as exc:
+            (folder / name).unlink(missing_ok=True)
+            print(f"Could not download {name}: {exc}")
+    print(f"OCR word lists: in {folder}")
+
+
+def offer_word_lists(tesseract_path: str) -> None:
+    languages = sorted(installed_languages(tesseract_path))
+    if not missing_word_lists(languages, user_word_list_directory()):
+        print("OCR word lists: found.")
+        return
+    print("OCR word lists: Subtitle Edit's lists fix common OCR mistakes, such as | for I.")
+    if ask("Download them for the languages Tesseract reads?"):
+        install_word_lists(languages)
+
+
 def _install_with(manager: PackageManager | None, label: str, packages: tuple[str, ...]) -> None:
     if manager is None:
         print(f"Install {label} with your package manager, then run this installer again.")
@@ -307,6 +351,7 @@ def set_up_ocr(manager: PackageManager | None) -> None:
         return
     print("OCR: found seconv and Tesseract.")
     offer_languages(tools.tesseract_path)
+    offer_word_lists(tools.tesseract_path)
 
 
 def main() -> int:

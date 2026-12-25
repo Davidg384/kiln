@@ -280,12 +280,22 @@ class AudioCodec:
         return min(bitrate, self.max_bitrate) if self.max_bitrate else bitrate
 
 
+# Other layouts make FFmpeg describe the channels in a way browsers can't decode.
+BROWSER_AAC_CHANNEL_LAYOUTS = "5.1|5.0|4.0|3.0|stereo|mono"
+
 AUDIO_CODECS: dict[str, AudioCodec] = {
     codec.key: codec
     for codec in (
         AudioCodec(key="auto", label="Auto (best for container)", encoder=None, family=None),
         AudioCodec(key="copy", label="Copy (no re-encode)", encoder=None, family=None),
-        AudioCodec(key="aac", label="AAC", encoder="aac", family="aac"),
+        AudioCodec(
+            key="aac",
+            label="AAC",
+            encoder="aac",
+            family="aac",
+            channel_layouts=BROWSER_AAC_CHANNEL_LAYOUTS,
+            max_channels=6,
+        ),
         AudioCodec(
             key="opus",
             label="Opus",

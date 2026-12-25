@@ -57,7 +57,8 @@ def read_image_subtitles(
 ) -> dict[int, Path] | None:
     """Read each image subtitle track into a WebVTT file in ``folder``, by stream index.
 
-    Returns None when cancelled and raises SubtitleOcrError when a track can't be read.
+    A track with no subtitle pictures in it gets no file. Returns None when cancelled and
+    raises SubtitleOcrError when a track can't be read.
     """
     track_files = _copy_tracks(tools, media_info, streams, folder, cancel_event)
     if track_files is None:
@@ -77,6 +78,8 @@ def read_image_subtitles(
         )
         if result.cancelled:
             return None
+        if result.found_no_subtitles:
+            continue
         if not result.succeeded or not text_file.is_file():
             raise SubtitleOcrError(
                 f"Could not read subtitle {_track_name(stream)} with OCR: {result.problem()}"

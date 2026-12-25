@@ -77,6 +77,7 @@ def _run(
     media_info: MediaInfo,
     *,
     delete_source: bool = True,
+    delete_source_after_ocr: bool = False,
     ocr_tools: OcrTools | None = None,
     on_progress: Callable[[float, str], None] = lambda *_: None,
     **settings: object,
@@ -85,7 +86,11 @@ def _run(
     request = JobRequest(
         media_info=media_info,
         encode_settings=encode_settings,
-        output_settings=OutputSettings(delete_source=delete_source, use_recycle_bin=False),
+        output_settings=OutputSettings(
+            delete_source=delete_source,
+            use_recycle_bin=False,
+            delete_source_after_ocr=delete_source_after_ocr,
+        ),
     )
     context = JobContext(FFmpegTools("ffmpeg", "ffprobe"), ocr_tools=ocr_tools)
     return run_job(request, context, on_progress, threading.Event())
@@ -284,6 +289,19 @@ def test_image_subtitles_are_read_with_ocr_into_the_dash_export(
     assert ocr.folder is not None and not ocr.folder.exists()
 
 
+def test_the_source_can_be_deleted_after_ocr_when_chosen(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    FakeTools(monkeypatch, SMALL_SAVING)
+    FakeOcr(monkeypatch)
+    media_info = _episode_with_pgs(tmp_path)
+    result = _run(media_info, ocr_tools=OCR_TOOLS, delete_source_after_ocr=True)
+
+    assert result.succeeded, result.error
+    assert result.source_deleted and not media_info.path.exists()
+    assert result.source_kept_reason is None
+
+
 def test_without_ocr_tools_image_subtitles_still_skip_the_file(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -336,3 +354,22 @@ def test_left_out_tracks_and_ocr_are_both_reasons_to_keep_the_source(
     assert result.source_kept_reason == (
         "some tracks were left out and subtitles were read with OCR, which can misread text"
     )
+
+
+def test_deleting_after_ocr_still_keeps_a_source_with_left_out_tracks(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    FakeTools(monkeypatch, SMALL_SAVING)
+    FakeOcr(monkeypatch)
+    source = _source(tmp_path, "episode.mkv")
+    media_info = _media_info(
+        source,
+        video_stream(0),
+        _aac(),
+        subtitle_stream(2, "hdmv_pgs_subtitle"),
+        subtitle_stream(3, "dvb_subtitle"),
+    )
+    result = _run(media_info, ocr_tools=OCR_TOOLS, delete_source_after_ocr=True)
+
+    assert result.succeeded, result.error
+    assert source.exists() and result.source_kept_reason == "some tracks were left out"

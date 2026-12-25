@@ -91,6 +91,21 @@ def test_sources_are_kept_unless_another_choice_is_made(
     assert choices == {"keep": (False, True), "recycle": (True, True), "delete": (True, False)}
 
 
+def test_deleting_the_source_after_ocr_is_a_choice_that_needs_deleting_on(
+    qt_application: QApplication,
+) -> None:
+    panel = SettingsPanel(AppSettings())
+    checkbox = panel.delete_source_after_ocr
+    assert not checkbox.isChecked() and not checkbox.isEnabled()
+
+    panel.source_action_combo.setCurrentIndex(panel.source_action_combo.findData("recycle"))
+    assert checkbox.isEnabled()
+    checkbox.setChecked(True)
+    output = panel.output_settings()
+    assert output.delete_source_after_ocr
+    assert SettingsPanel(AppSettings(output=output)).delete_source_after_ocr.isChecked()
+
+
 @pytest.mark.skipif(INSTALLED_TOOLS is None, reason="FFmpeg is not installed")
 def test_queue_converts_an_added_file(
     open_window: Callable[[FFmpegTools], MainWindow],

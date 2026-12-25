@@ -13,6 +13,7 @@ from kiln.ocr.tools import (
     tessdata_directory,
     tesseract_language,
     user_seconv_directory,
+    user_word_list_directory,
 )
 
 
@@ -100,6 +101,13 @@ def test_the_installers_seconv_folder_needs_no_administrator(
     assert user_seconv_directory() == tmp_path / "Programs" / "SeConv"
     monkeypatch.delenv("LOCALAPPDATA")
     assert user_seconv_directory() == Path.home() / ".local" / "share" / "kiln" / "SeConv"
+
+
+def test_word_lists_are_kept_per_user(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    assert user_word_list_directory() == tmp_path / "Kiln" / "OcrWordLists"
+    monkeypatch.delenv("LOCALAPPDATA")
+    assert user_word_list_directory() == Path.home() / ".local" / "share" / "kiln" / "OcrWordLists"
 
 
 def test_ocr_needs_both_programs(no_installed_programs: Path) -> None:
