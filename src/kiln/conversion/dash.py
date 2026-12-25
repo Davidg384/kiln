@@ -49,13 +49,15 @@ _MANIFEST_NAMESPACES = {
 class SubtitleFile:
     """One subtitle file written beside the manifest, and how FFmpeg makes it.
 
-    A file with a ``text_file`` is copied from there instead of written by FFmpeg.
+    A file with a ``text_file`` is copied from there instead of written by FFmpeg. A WebVTT
+    file ``from_styled_track`` needs the leftovers of the styled subtitles removed.
     """
 
     stream_index: int
     codec: str
     name: str
     text_file: Path | None = None
+    from_styled_track: bool = False
 
 
 def keyframe_interval(fps: float) -> int:
@@ -92,10 +94,17 @@ def subtitle_files(plan: ConversionPlan) -> list[SubtitleFile]:
     files = []
     for subtitle in plan.subtitles:
         index = subtitle.stream.index
+        is_styled = subtitle.stream.codec in _STYLED_SUBTITLE_CODECS
         files.append(
-            SubtitleFile(index, "webvtt", subtitle_file_name(subtitle), subtitle.text_file)
+            SubtitleFile(
+                index,
+                "webvtt",
+                subtitle_file_name(subtitle),
+                subtitle.text_file,
+                from_styled_track=is_styled and subtitle.text_file is None,
+            )
         )
-        if subtitle.stream.codec in _STYLED_SUBTITLE_CODECS:
+        if is_styled:
             files.append(SubtitleFile(index, "copy", f"{_subtitle_base_name(subtitle)}.ass"))
     return files
 

@@ -166,7 +166,12 @@ named like the source (plus the file name suffix) that holds:
   at the front.
 - `subtitle-<track>.<language>.vtt` for each text subtitle track, where
   `<track>` is the stream number in the source and `<language>` its language
-  tag or `und`
+  tag or `und`. For ASS and SSA subtitles, the vector drawings they use for signs
+  and effects, and comments in braces, are removed: FFmpeg writes them as text,
+  but players of styled subtitles never show them. In every subtitle file, a line
+  repeated in cues that follow on from or overlap each other becomes one cue:
+  dash.js joins such cues itself as it loads them, and with many of them that
+  breaks playback as soon as the subtitles are turned on.
 - `subtitle-<track>.<language>.ass` as well, for ASS and SSA subtitles: the
   original styled subtitles, which the manifest doesn't list
 
@@ -362,6 +367,7 @@ Everything outside `gui/` is Qt-free.
 | `conversion/arguments.py` | Turns a conversion plan into FFmpeg arguments |
 | `conversion/bflix.py` | The Bflix preset's per-file decisions |
 | `conversion/dash.py` | DASH muxer arguments, subtitle files and the finished manifest |
+| `conversion/webvtt.py` | Tidying WebVTT for browsers: drawings and braces from styled subtitles, repeated cues |
 | `conversion/mp4_boxes.py` | Reading MP4 box headers: the `sidx` position and whether the index comes first |
 | `conversion/track_extraction.py` | Names and FFmpeg arguments for MKV track extraction |
 | `conversion/size_estimate.py` | Output-size estimates |

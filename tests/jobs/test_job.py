@@ -54,6 +54,8 @@ def _run_dash_job(
     track: bytes = INDEXED_TRACK,
     *,
     delete_source: bool = True,
+    subtitle_codec: str = "subrip",
+    subtitle_cues: str = "",
 ) -> JobResult:
     def write_dash_outputs(args: list[str], *_: object) -> FFmpegRunResult:
         ffmpeg_manifest = Path(args[args.index("dash") + 1])
@@ -61,13 +63,17 @@ def _run_dash_job(
         assert ffmpeg_manifest.name != "manifest.mpd"
         ffmpeg_manifest.write_text(manifest, encoding="utf-8")
         (ffmpeg_manifest.parent / "track-0.mp4").write_bytes(track)
-        (ffmpeg_manifest.parent / "subtitle-2.eng.vtt").write_text("WEBVTT\n", encoding="utf-8")
+        (ffmpeg_manifest.parent / "subtitle-2.eng.vtt").write_text(
+            f"WEBVTT\n{subtitle_cues}", encoding="utf-8"
+        )
+        if subtitle_codec == "ass":
+            (ffmpeg_manifest.parent / "subtitle-2.eng.ass").write_text("[Script Info]\n")
         return FFmpegRunResult(returncode=0, cancelled=False, error_output="")
 
     monkeypatch.setattr(job, "run_ffmpeg", write_dash_outputs)
     request = JobRequest(
         media_info=make_media_info(
-            video_stream(0), audio_stream(1), subtitle_stream(2), path=str(source)
+            video_stream(0), audio_stream(1), subtitle_stream(2, subtitle_codec), path=str(source)
         ),
         encode_settings=EncodeSettings(container="dash", video_codec="h264", use_gpu=False),
         output_settings=OutputSettings(
@@ -133,6 +139,30 @@ def test_finished_export_replaces_the_earlier_one_and_deletes_the_source(
         export_folder / "manifest.mpd",
         export_folder / "subtitle-2.eng.vtt",
     ]
+
+
+def test_drawings_are_removed_from_subtitles_made_from_styled_ones(
+    monkeypatch: pytest.MonkeyPatch, source: Path
+) -> None:
+    cues = "\n00:01.000 --> 00:02.000\nm 0 0 l 5 5\n\n00:03.000 --> 00:04.000\nHello\n"
+
+    result = _run_dash_job(monkeypatch, source, subtitle_codec="ass", subtitle_cues=cues)
+
+    assert result.succeeded, result.error
+    subtitles = _export_folder(source) / "subtitle-2.eng.vtt"
+    assert subtitles.read_text(encoding="utf-8") == "WEBVTT\n\n00:03.000 --> 00:04.000\nHello\n"
+
+
+def test_lines_repeated_in_cues_that_follow_on_are_joined(
+    monkeypatch: pytest.MonkeyPatch, source: Path
+) -> None:
+    cues = "\n00:01.000 --> 00:02.000\nHello\n\n00:02.000 --> 00:03.000\nHello\n"
+
+    result = _run_dash_job(monkeypatch, source, subtitle_cues=cues)
+
+    assert result.succeeded, result.error
+    subtitles = _export_folder(source) / "subtitle-2.eng.vtt"
+    assert subtitles.read_text(encoding="utf-8") == "WEBVTT\n\n00:01.000 --> 00:03.000\nHello\n"
 
 
 def _plain_request(source: Path, **settings: object) -> JobRequest:

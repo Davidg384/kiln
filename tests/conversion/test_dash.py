@@ -139,6 +139,19 @@ def test_styled_subtitles_also_keep_their_original() -> None:
     ]
 
 
+def test_only_webvtt_made_from_styled_subtitles_is_cleaned() -> None:
+    plan = _dash_plan(_movie_with_titles())
+    cleaned = {
+        subtitle_file.name: subtitle_file.from_styled_track
+        for subtitle_file in subtitle_files(plan)
+    }
+    assert cleaned == {
+        "subtitle-3.eng.vtt": False,
+        "subtitle-5.eng.vtt": True,
+        "subtitle-5.eng.ass": False,
+    }
+
+
 def test_subtitles_read_with_ocr_are_copied_in_rather_than_written_by_ffmpeg() -> None:
     media_info = _movie_with_titles()
     plan = _dash_plan(media_info)

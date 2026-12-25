@@ -58,6 +58,8 @@ class FakeTools:
             ffmpeg_manifest = Path(args[args.index("dash") + 1])
             ffmpeg_manifest.write_text(FFMPEG_MANIFEST, encoding="utf-8")
             (ffmpeg_manifest.parent / "track-0.mp4").write_bytes(INDEXED_TRACK)
+            for subtitle_path in (Path(arg) for arg in args if arg.endswith((".vtt", ".ass"))):
+                subtitle_path.write_text("WEBVTT\n", encoding="utf-8")
         else:
             Path(args[-1]).write_bytes(_mp4_bytes(index_first=True))
         return FFmpegRunResult(returncode=0, cancelled=False, error_output="")

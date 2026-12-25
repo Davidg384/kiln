@@ -39,6 +39,7 @@ from kiln.conversion.track_extraction import (
     default_extraction_streams,
     plan_track_outputs,
 )
+from kiln.conversion.webvtt import merge_repeated_cues, remove_styled_subtitle_leftovers
 from kiln.ffmpeg.executables import FFmpegTools
 from kiln.ffmpeg.probe import MediaInfo, StreamInfo
 from kiln.ffmpeg.process import FFmpegProgress, run_ffmpeg
@@ -297,8 +298,13 @@ def _encoding_label(plan: ConversionPlan) -> str:
 def _complete_dash_manifest(manifest_path: Path, plan: ConversionPlan) -> str | None:
     try:
         for subtitle_file in subtitle_files(plan):
+            path = manifest_path.parent / subtitle_file.name
             if subtitle_file.text_file is not None:
-                shutil.copyfile(subtitle_file.text_file, manifest_path.parent / subtitle_file.name)
+                shutil.copyfile(subtitle_file.text_file, path)
+            elif subtitle_file.from_styled_track:
+                remove_styled_subtitle_leftovers(path)
+            if subtitle_file.codec == "webvtt":
+                merge_repeated_cues(path)
         complete_manifest(manifest_path, plan)
     except (OSError, ValueError, SyntaxError) as exc:
         return f"Could not finish the DASH manifest: {exc}"
