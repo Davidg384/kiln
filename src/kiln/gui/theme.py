@@ -213,6 +213,9 @@ QTableView::item, QTreeWidget::item, QListWidget::item {{
     padding: 4px;
     border: none;
 }}
+QTreeWidget::item:selected {{
+    background: #2d3a66;
+}}
 QHeaderView::section {{
     background: {CARD};
     color: {MUTED};

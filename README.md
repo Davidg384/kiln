@@ -8,8 +8,10 @@ uses FFmpeg for the encoding and PySide6 (Qt) for the interface.
 ## Features
 
 - **Add videos** one file at a time, or open a folder (with or without its
-  sub-folders) and use **Add All**, **Add Checked** or double-click. You can
-  also drop files and folders onto the window.
+  sub-folders) and use **Add All**, **Add Checked** or double-click. To check
+  several at once, drag over their names (or Shift- or Ctrl-click them) and
+  click **Check selected** or **Uncheck selected**. You can also drop files and
+  folders onto the window.
 - **Queue** with reordering, removal, requeueing, per-file progress (with the
   encoding fps and speed) and an overall progress bar with the time left. You
   can add files while the queue is running. **Open Folder** shows the selected

@@ -100,6 +100,14 @@ class LibraryPanel(QWidget):
         check_buttons.addWidget(self.check_none_button)
         layout.addLayout(check_buttons)
 
+        selection_buttons = QHBoxLayout()
+        self.check_selected_button = QPushButton("Check selected")
+        self.uncheck_selected_button = QPushButton("Uncheck selected")
+        for button in (self.check_selected_button, self.uncheck_selected_button):
+            button.setToolTip("Drag over rows, or Shift- or Ctrl-click them, to select several")
+            selection_buttons.addWidget(button)
+        layout.addLayout(selection_buttons)
+
         add_buttons = QHBoxLayout()
         self.add_checked_button = QPushButton("Add Checked")
         self.add_all_button = QPushButton("Add All")
@@ -115,14 +123,25 @@ class LibraryPanel(QWidget):
         self.add_files_button.clicked.connect(self.add_files_requested)
         self.include_subfolders.toggled.connect(self._on_include_subfolders_toggled)
         self.name_filter.textChanged.connect(self._apply_name_filter)
-        self.check_all_button.clicked.connect(lambda: self._set_visible_items_checked(True))
-        self.check_none_button.clicked.connect(lambda: self._set_visible_items_checked(False))
+        self.check_all_button.clicked.connect(
+            lambda: self._set_checked(self._visible_tree_items(), True)
+        )
+        self.check_none_button.clicked.connect(
+            lambda: self._set_checked(self._visible_tree_items(), False)
+        )
+        self.check_selected_button.clicked.connect(
+            lambda: self._set_checked(self._selected_visible_tree_items(), True)
+        )
+        self.uncheck_selected_button.clicked.connect(
+            lambda: self._set_checked(self._selected_visible_tree_items(), False)
+        )
         self.add_checked_button.clicked.connect(self._add_checked_files)
         self.add_all_button.clicked.connect(lambda: self._request_add(self._visible_paths()))
         self.file_tree.itemDoubleClicked.connect(
             lambda tree_item: self._request_add([_item_path(tree_item)])
         )
         self.file_tree.itemChanged.connect(self._update_summary)
+        self.file_tree.itemSelectionChanged.connect(self._update_summary)
         self._update_buttons()
 
     @property
@@ -177,6 +196,9 @@ class LibraryPanel(QWidget):
     def _visible_tree_items(self) -> list[QTreeWidgetItem]:
         return [tree_item for tree_item in self._tree_items() if not tree_item.isHidden()]
 
+    def _selected_visible_tree_items(self) -> list[QTreeWidgetItem]:
+        return [tree_item for tree_item in self._visible_tree_items() if tree_item.isSelected()]
+
     def _visible_paths(self) -> list[Path]:
         return [_item_path(tree_item) for tree_item in self._visible_tree_items()]
 
@@ -191,10 +213,10 @@ class LibraryPanel(QWidget):
             tree_item.setHidden(bool(search_text) and search_text not in name)
         self._update_summary()
 
-    def _set_visible_items_checked(self, checked: bool) -> None:
+    def _set_checked(self, tree_items: list[QTreeWidgetItem], checked: bool) -> None:
         check_state = Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
         self.file_tree.blockSignals(True)
-        for tree_item in self._visible_tree_items():
+        for tree_item in tree_items:
             tree_item.setCheckState(_NAME_COLUMN, check_state)
         self.file_tree.blockSignals(False)
         self._update_summary()
@@ -211,7 +233,7 @@ class LibraryPanel(QWidget):
 
     def _add_checked_files(self) -> None:
         self._request_add(self._checked_or_selected_paths())
-        self._set_visible_items_checked(False)
+        self._set_checked(self._visible_tree_items(), False)
 
     def _request_add(self, paths: list[Path]) -> None:
         if paths:
@@ -220,7 +242,10 @@ class LibraryPanel(QWidget):
     def _update_summary(self, *_: object) -> None:
         visible_items = self._visible_tree_items()
         checked_count = sum(1 for tree_item in visible_items if _is_checked(tree_item))
+        selected_count = len(self._selected_visible_tree_items())
         summary = f"{len(visible_items)} videos · {checked_count} checked" if self._root else ""
+        if selected_count:
+            summary += f" · {selected_count} selected"
         self.summary_label.setText(summary)
         self._update_buttons()
 
@@ -233,3 +258,6 @@ class LibraryPanel(QWidget):
             self.add_all_button,
         ):
             button.setEnabled(has_files)
+        has_selection = bool(self._selected_visible_tree_items())
+        self.check_selected_button.setEnabled(has_selection)
+        self.uncheck_selected_button.setEnabled(has_selection)
