@@ -185,10 +185,12 @@ Kiln writes the export in a `.kiln-partial` folder inside the output folder and
 moves `manifest.mpd` into place last, so a folder with a manifest always holds
 a complete export. If the manifest can't be finished, the job fails and the
 source and any earlier export are kept. When overwriting is on, an existing
-export is replaced only after the new one is complete. The working folder is
-marked not to be indexed, because Windows Search reading FFmpeg's manifest
-while FFmpeg replaces it makes the export fail; the finished files keep that
-mark. Files with the names
+export is replaced only after the new one is complete. FFmpeg replaces its
+manifest again and again while it writes, and stops if another program has it
+open at that moment. So the working folder is marked not to be indexed by
+Windows Search (the finished files keep that mark), and when a virus scanner
+or anything else still gets in the way, Kiln starts the export again, up to
+two more times, with a warning. Files with the names
 above, and those of Kiln's older WebM exports (`init-stream*.webm`,
 `chunk-stream*.webm`), are replaced or removed, and anything else in the folder
 is left alone.

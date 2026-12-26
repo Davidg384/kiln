@@ -56,12 +56,20 @@ def _run_dash_job(
     delete_source: bool = True,
     subtitle_codec: str = "subrip",
     subtitle_cues: str = "",
+    failures: list[str] | None = None,
 ) -> JobResult:
+    remaining_failures = list(failures or [])
+
     def write_dash_outputs(args: list[str], *_: object) -> FFmpegRunResult:
         ffmpeg_manifest = Path(args[args.index("dash") + 1])
         assert ffmpeg_manifest.parent.name == ".kiln-partial"
         assert ffmpeg_manifest.name != "manifest.mpd"
+        assert not ffmpeg_manifest.exists()
         ffmpeg_manifest.write_text(manifest, encoding="utf-8")
+        if remaining_failures:
+            return FFmpegRunResult(
+                returncode=1, cancelled=False, error_output=remaining_failures.pop(0)
+            )
         (ffmpeg_manifest.parent / "track-0.mp4").write_bytes(track)
         (ffmpeg_manifest.parent / "subtitle-2.eng.vtt").write_text(
             f"WEBVTT\n{subtitle_cues}", encoding="utf-8"
@@ -163,6 +171,42 @@ def test_lines_repeated_in_cues_that_follow_on_are_joined(
     assert result.succeeded, result.error
     subtitles = _export_folder(source) / "subtitle-2.eng.vtt"
     assert subtitles.read_text(encoding="utf-8") == "WEBVTT\n\n00:01.000 --> 00:03.000\nHello\n"
+
+
+MANIFEST_NOT_REPLACED = (
+    "[dash @ 0] failed to rename file ffmpeg-manifest.mpd.tmp to ffmpeg-manifest.mpd: "
+    "Operation not permitted\n[out#0/dash @ 0] Task finished with error: Operation not permitted"
+)
+
+
+def test_export_is_started_again_when_its_manifest_could_not_be_replaced(
+    monkeypatch: pytest.MonkeyPatch, source: Path
+) -> None:
+    result = _run_dash_job(monkeypatch, source, failures=[MANIFEST_NOT_REPLACED] * 2)
+
+    assert result.succeeded, result.error
+    assert (_export_folder(source) / "manifest.mpd").exists()
+    assert sum("started again" in warning for warning in result.warnings) == 2
+
+
+def test_export_fails_when_its_manifest_could_not_be_replaced_three_times(
+    monkeypatch: pytest.MonkeyPatch, source: Path
+) -> None:
+    result = _run_dash_job(monkeypatch, source, failures=[MANIFEST_NOT_REPLACED] * 3)
+
+    assert not result.succeeded
+    assert result.error == "[out#0/dash @ 0] Task finished with error: Operation not permitted"
+    assert source.exists()
+    assert not _export_folder(source).exists()
+
+
+def test_other_ffmpeg_failures_are_not_retried(
+    monkeypatch: pytest.MonkeyPatch, source: Path
+) -> None:
+    result = _run_dash_job(monkeypatch, source, failures=["Invalid data found", "unused"])
+
+    assert result.error == "Invalid data found"
+    assert not result.warnings
 
 
 def _plain_request(source: Path, **settings: object) -> JobRequest:

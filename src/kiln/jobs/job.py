@@ -42,7 +42,7 @@ from kiln.conversion.track_extraction import (
 from kiln.conversion.webvtt import merge_repeated_cues, remove_styled_subtitle_leftovers
 from kiln.ffmpeg.executables import FFmpegTools
 from kiln.ffmpeg.probe import MediaInfo, StreamInfo
-from kiln.ffmpeg.process import FFmpegProgress, run_ffmpeg
+from kiln.ffmpeg.process import FFmpegProgress, FFmpegRunResult, run_ffmpeg
 from kiln.files.drives import exclude_from_indexing, is_network_path
 from kiln.files.output_paths import (
     available_output_path,
@@ -66,6 +66,8 @@ from kiln.settings import EncodeSettings, OutputSettings
 
 _EXTRACTION_PROGRESS_WEIGHT = 0.15
 _PENDING_MANIFEST_FILE_NAME = "manifest.pending"
+_MANIFEST_REPLACE_FAILED = "failed to rename file"
+_DASH_RESTARTS = 2
 _OCR_SPEED = 40.0  # Seconds of video seconv reads per second, per subtitle track.
 
 ProgressCallback = Callable[[float, str], None]
@@ -564,6 +566,47 @@ def run_job(
     return result
 
 
+def _prepare_working_folder(step: _FFmpegStep) -> None:
+    if step.working_folder is not None:
+        step.working_folder.mkdir(parents=True, exist_ok=True)
+        exclude_from_indexing(step.working_folder)
+
+
+def _failed_to_replace_manifest(step: _FFmpegStep, run_result: FFmpegRunResult) -> bool:
+    return (
+        step.working_folder is not None
+        and not run_result.succeeded
+        and not run_result.cancelled
+        and _MANIFEST_REPLACE_FAILED in run_result.error_output
+    )
+
+
+def _run_step(
+    step: _FFmpegStep,
+    on_progress: Callable[[FFmpegProgress], None],
+    cancel_event: threading.Event,
+    warnings: list[str],
+) -> FFmpegRunResult:
+    """Run the step's FFmpeg, starting a DASH export again if its manifest couldn't be replaced.
+
+    FFmpeg stops when it can't replace its manifest, which happens when another program,
+    such as a virus scanner, has it open for a moment.
+    """
+    _prepare_working_folder(step)
+    run_result = run_ffmpeg(step.args, on_progress, cancel_event)
+    for _ in range(_DASH_RESTARTS):
+        if not _failed_to_replace_manifest(step, run_result):
+            break
+        warnings.append(
+            "FFmpeg could not replace its manifest because another program had it open, "
+            "so the export was started again"
+        )
+        _delete_partial_outputs(step)
+        _prepare_working_folder(step)
+        run_result = run_ffmpeg(step.args, on_progress, cancel_event)
+    return run_result
+
+
 def _run_steps(
     request: JobRequest,
     context: JobContext,
@@ -592,9 +635,6 @@ def _run_steps(
     for step in steps:
         for path in step.output_paths:
             path.parent.mkdir(parents=True, exist_ok=True)
-        if step.working_folder is not None:
-            step.working_folder.mkdir(parents=True, exist_ok=True)
-            exclude_from_indexing(step.working_folder)
 
         def report_step_progress(
             progress: FFmpegProgress,
@@ -611,7 +651,7 @@ def _run_steps(
 
         on_progress(completed_weight, step.label)
         step_started_at = time.monotonic()
-        run_result = run_ffmpeg(step.args, report_step_progress, cancel_event)
+        run_result = _run_step(step, report_step_progress, cancel_event, result.warnings)
         if not run_result.succeeded:
             _delete_partial_outputs(step)
             result.cancelled = run_result.cancelled
