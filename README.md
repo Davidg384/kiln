@@ -185,7 +185,10 @@ Kiln writes the export in a `.kiln-partial` folder inside the output folder and
 moves `manifest.mpd` into place last, so a folder with a manifest always holds
 a complete export. If the manifest can't be finished, the job fails and the
 source and any earlier export are kept. When overwriting is on, an existing
-export is replaced only after the new one is complete. Files with the names
+export is replaced only after the new one is complete. The working folder is
+marked not to be indexed, because Windows Search reading FFmpeg's manifest
+while FFmpeg replaces it makes the export fail; the finished files keep that
+mark. Files with the names
 above, and those of Kiln's older WebM exports (`init-stream*.webm`,
 `chunk-stream*.webm`), are replaced or removed, and anything else in the folder
 is left alone.
@@ -375,7 +378,7 @@ Everything outside `gui/` is Qt-free.
 | `files/video_scanner.py` | Finding video files in a folder |
 | `files/output_paths.py` | Where outputs are written |
 | `files/output_replacement.py` | Swapping previous output files for new ones |
-| `files/drives.py` | Telling network folders from local ones |
+| `files/drives.py` | Telling network folders from local ones, and keeping folders out of Windows Search |
 | `jobs/job.py` | Runs one queued file: extract, convert, delete the source |
 | `jobs/bflix_job.py` | The Bflix steps before converting: decide, check the size, OCR, skip |
 | `jobs/size_check.py` | Encoding size check samples and comparing them with the source |

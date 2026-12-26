@@ -43,7 +43,7 @@ from kiln.conversion.webvtt import merge_repeated_cues, remove_styled_subtitle_l
 from kiln.ffmpeg.executables import FFmpegTools
 from kiln.ffmpeg.probe import MediaInfo, StreamInfo
 from kiln.ffmpeg.process import FFmpegProgress, run_ffmpeg
-from kiln.files.drives import is_network_path
+from kiln.files.drives import exclude_from_indexing, is_network_path
 from kiln.files.output_paths import (
     available_output_path,
     conversion_output_path,
@@ -314,9 +314,10 @@ def _complete_dash_manifest(manifest_path: Path, plan: ConversionPlan) -> str | 
 def _dash_working_folder(media_info: MediaInfo, output_folder: Path) -> Path:
     """Where FFmpeg writes a DASH export.
 
-    FFmpeg replaces its manifest again and again while it writes, which fails on a network
-    share when something there, such as a media server's scan, has the manifest open. So
-    for a share it writes on this computer when there is room, and the export is copied over.
+    FFmpeg replaces its manifest again and again while it writes, which fails when something
+    has the manifest open: a media server's scan on a network share, or Windows Search here,
+    which the working folder is excluded from. So for a share it writes on this computer when
+    there is room, and the export is copied over.
     """
     local_root = Path(tempfile.gettempdir())
     if (
@@ -593,6 +594,7 @@ def _run_steps(
             path.parent.mkdir(parents=True, exist_ok=True)
         if step.working_folder is not None:
             step.working_folder.mkdir(parents=True, exist_ok=True)
+            exclude_from_indexing(step.working_folder)
 
         def report_step_progress(
             progress: FFmpegProgress,
